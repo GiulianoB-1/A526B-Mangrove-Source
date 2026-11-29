@@ -4,9 +4,9 @@ import argparse, gzip, hashlib, json, subprocess
 from pathlib import Path
 from p480_boot_repack import parse_boot
 
-BASE = "b6f92e1e0ca89fa637628d16f58c89ff71fb8bfb"
+BASE = "b962f8b761c813ceceec6d41ff5f85c028ba8a4a"
 p = argparse.ArgumentParser()
-p.add_argument("--variant", choices=["P488-CMDLINE", "P487-PROBE", "SD1"], required=True)
+p.add_argument("--variant", choices=["P488-CMDLINE", "P487-SPK1", "SD1"], required=True)
 p.add_argument("--source", required=True)
 args = p.parse_args()
 pkg = Path("package/A3C")
@@ -34,7 +34,7 @@ assert sha(boot["dtb"]) == meta["original_boot_dtb_sha256"]
 assert sha(boot["ramdisk"]) == meta["original_ramdisk_sha256"]
 assert "nohlt" not in boot["cmdline"].split()
 assert "androidboot.selinux=permissive" not in boot["cmdline"].split()
-assert 'return "TAS_NOT_PORTED";' in Path("drivers/soc/qcom/p472_tg_audio/a3c/kona.c").read_text()
+assert 'return "TAS_PROBE_FAILED";' in Path("drivers/soc/qcom/p472_tg_audio/a3c/kona.c").read_text()
 assert "static bool autostart = true;" in Path("drivers/a52_447/a52_autostart.c").read_text()
 cfg = (pkg / ".config").read_text().splitlines()
 assert "CONFIG_P480_A3C=y" in cfg
@@ -44,15 +44,21 @@ if args.variant == "P488-CMDLINE":
     assert git("diff", BASE, args.source, "--", "ci/build.config") == ""
     assert "CONFIG_SND_SOC_TAS256x=y" not in cfg
     assert "CONFIG_MMC_SDHCI_MSM=y" not in cfg
-elif args.variant == "P487-PROBE":
+elif args.variant == "P487-SPK1":
     assert "CONFIG_SND_SOC_TAS256x=y" in cfg
     assert "CONFIG_MMC_SDHCI_MSM=y" not in cfg
     assert b"P487 TAS PROBE_POWER addr=" in native and b"shutdown=1" in native
     src = Path("drivers/soc/qcom/p472_tg_audio/a3b/asoc/codecs/tas256x/os_layer/src/tas256x-regmap.c").read_text()
     assert "static bool p487_tas_enabled = true;" in src
     probe = src.split("static int tas256x_i2c_probe(", 1)[1].split("static int tas256x_i2c_remove(", 1)[0]
-    for forbidden in ("tas256x_register_codec(", "tas256x_register_misc(", "register_tas256x_reset_func(", "tas256x_enable_irq(p_tas256x, true)"):
-        assert forbidden not in probe, forbidden
+    for required in ("tas256x_register_codec(", "register_tas256x_reset_func(", "p487_tas_component_ready"):
+        assert required in probe, required
+    assert "tas256x_register_misc(" not in probe
+    for marker in (b"P487 TAS IV_PORT 0x1017", b"P487 TAS STREAM", b"P487 TAS CALIB_UNWIND", b"P487 TAS IRQ", b"TAS_PROBE_FAILED"):
+        assert marker in native, marker
+    codec = Path("drivers/soc/qcom/p472_tg_audio/a3b/asoc/codecs/tas256x/os_layer/src/tas256x-codec.c").read_text()
+    assert "p487_playback_authorized" in codec and "tas25xx_send_algo_calibration" in codec
+    assert git("diff", BASE, args.source, "--", "drivers/mmc", "include/linux/mmc/host.h") == ""
 else:
     assert "CONFIG_MMC_SDHCI_MSM=y" in cfg
     assert "CONFIG_SND_SOC_TAS256x=y" not in cfg
