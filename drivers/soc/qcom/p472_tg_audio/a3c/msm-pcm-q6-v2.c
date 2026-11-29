@@ -2116,186 +2116,121 @@ fail:
 	return ret;
 }
 
-#if IS_ENABLED(CONFIG_AUDIO_QGKI)
-static int msm_pcm_playback_app_type_cfg_ctl_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
+/* P487: TG's PCM app-type mixer ABI, using native 5.10 controls.
+ * TG pcm_usr_ctl_info reports 128 integer values, only the first four
+ * carry app type, ACDB, sample rate and backend ID. Do not introduce
+ * the newer COPP-token or bit-width semantics into this TG ABI.
+ */
+static int p487_pcm_appcfg_info(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_info *uinfo)
 {
-	u64 fe_id = kcontrol->private_value;
-	int session_type = SESSION_TYPE_RX;
-	int be_id = ucontrol->value.integer.value[3];
-	struct msm_pcm_stream_app_type_cfg cfg_data = {0, 0, 48000, 0, 0};
-	int ret = 0;
-
-	cfg_data.app_type = ucontrol->value.integer.value[0];
-	cfg_data.acdb_dev_id = ucontrol->value.integer.value[1];
-	if (ucontrol->value.integer.value[2] != 0)
-		cfg_data.sample_rate = ucontrol->value.integer.value[2];
-	if (ucontrol->value.integer.value[4] != 0)
-		cfg_data.copp_token = ucontrol->value.integer.value[4];
-	if (ucontrol->value.integer.value[5] != 0)
-		cfg_data.bit_width = ucontrol->value.integer.value[5];
-	pr_info("%s: fe_id- %llu session_type- %d be_id- %d app_type- %d acdb_dev_id- %d"
-		"sample_rate- %d copp_token- %d bit_width- %d\n",
-		__func__, fe_id, session_type, be_id, cfg_data.app_type, cfg_data.acdb_dev_id,
-		cfg_data.sample_rate, cfg_data.copp_token, cfg_data.bit_width);
-	ret = msm_pcm_routing_reg_stream_app_type_cfg(fe_id, session_type,
-						      be_id, &cfg_data);
-	if (ret < 0)
-		pr_err("%s: msm_pcm_routing_reg_stream_app_type_cfg failed returned %d\n",
-			__func__, ret);
-
-	return ret;
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 128;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = INT_MAX;
+	return 0;
 }
 
-static int msm_pcm_playback_app_type_cfg_ctl_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
+static int p487_pcm_appcfg_put(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol, int session)
 {
-	u64 fe_id = kcontrol->private_value;
-	int session_type = SESSION_TYPE_RX;
-	int be_id = 0;
-	struct msm_pcm_stream_app_type_cfg cfg_data = {0};
-	int ret = 0;
+	struct msm_pcm_stream_app_type_cfg cfg = {
+		.app_type = ucontrol->value.integer.value[0],
+		.acdb_dev_id = ucontrol->value.integer.value[1],
+		.sample_rate = ucontrol->value.integer.value[2] ?: 48000,
+	};
+	int be = ucontrol->value.integer.value[3];
+	int rc;
 
-	ret = msm_pcm_routing_get_stream_app_type_cfg(fe_id, session_type,
-						      &be_id, &cfg_data);
-	if (ret < 0) {
-		pr_err("%s: msm_pcm_routing_get_stream_app_type_cfg failed returned %d\n",
-			__func__, ret);
-		goto done;
-	}
-
-	ucontrol->value.integer.value[0] = cfg_data.app_type;
-	ucontrol->value.integer.value[1] = cfg_data.acdb_dev_id;
-	ucontrol->value.integer.value[2] = cfg_data.sample_rate;
-	ucontrol->value.integer.value[3] = be_id;
-	ucontrol->value.integer.value[4] = cfg_data.copp_token;
-	ucontrol->value.integer.value[5] = cfg_data.bit_width;
-	pr_debug("%s: fe_id- %llu session_type- %d be_id- %d app_type- %d acdb_dev_id- %d"
-		"sample_rate- %d copp_token- %d bit_width- %d\n",
-		__func__, fe_id, session_type, be_id, cfg_data.app_type, cfg_data.acdb_dev_id,
-		cfg_data.sample_rate, cfg_data.copp_token, cfg_data.bit_width);
-done:
-	return ret;
+	rc = msm_pcm_routing_reg_stream_app_type_cfg(kcontrol->private_value,
+						    session, be, &cfg);
+	pr_info_ratelimited("P487 APPCFG dev=%u dir=%c app_type=%d acdb=%d rate=%d be=%d rc=%d\n",
+			    kcontrol->id.device, session == SESSION_TYPE_RX ? 'p' : 'c',
+			    cfg.app_type, cfg.acdb_dev_id, cfg.sample_rate, be, rc);
+	return rc;
 }
 
-static int msm_pcm_capture_app_type_cfg_ctl_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
+static int p487_pcm_appcfg_get(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol, int session)
 {
-	u64 fe_id = kcontrol->private_value;
-	int session_type = SESSION_TYPE_TX;
-	int be_id = ucontrol->value.integer.value[3];
-	struct msm_pcm_stream_app_type_cfg cfg_data = {0, 0, 48000, 0, 0};
-	int ret = 0;
+	struct msm_pcm_stream_app_type_cfg cfg = {0};
+	int be = 0;
+	int rc;
 
-	cfg_data.app_type = ucontrol->value.integer.value[0];
-	cfg_data.acdb_dev_id = ucontrol->value.integer.value[1];
-	if (ucontrol->value.integer.value[2] != 0)
-		cfg_data.sample_rate = ucontrol->value.integer.value[2];
-	if (ucontrol->value.integer.value[4] != 0)
-		cfg_data.copp_token = ucontrol->value.integer.value[4];
-	if (ucontrol->value.integer.value[5] != 0)
-		cfg_data.bit_width = ucontrol->value.integer.value[5];
-	pr_info("%s: fe_id- %llu session_type- %d be_id- %d app_type- %d acdb_dev_id- %d"
-		"sample_rate- %d copp_token- %d bit_width- %d\n",
-		__func__, fe_id, session_type, be_id, cfg_data.app_type, cfg_data.acdb_dev_id,
-		cfg_data.sample_rate, cfg_data.copp_token, cfg_data.bit_width);
-	ret = msm_pcm_routing_reg_stream_app_type_cfg(fe_id, session_type,
-						      be_id, &cfg_data);
-	if (ret < 0)
-		pr_err("%s: msm_pcm_routing_reg_stream_app_type_cfg failed returned %d\n",
-			__func__, ret);
-
-	return ret;
+	rc = msm_pcm_routing_get_stream_app_type_cfg(kcontrol->private_value,
+						    session, &be, &cfg);
+	if (rc < 0)
+		return rc;
+	memset(ucontrol->value.integer.value, 0,
+	       sizeof(ucontrol->value.integer.value));
+	ucontrol->value.integer.value[0] = cfg.app_type;
+	ucontrol->value.integer.value[1] = cfg.acdb_dev_id;
+	ucontrol->value.integer.value[2] = cfg.sample_rate;
+	ucontrol->value.integer.value[3] = be;
+	return rc;
 }
 
-static int msm_pcm_capture_app_type_cfg_ctl_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
+static int p487_pcm_appcfg_playback_put(struct snd_kcontrol *kcontrol,
+				       struct snd_ctl_elem_value *ucontrol)
 {
-	u64 fe_id = kcontrol->private_value;
-	int session_type = SESSION_TYPE_TX;
-	int be_id = 0;
-	struct msm_pcm_stream_app_type_cfg cfg_data = {0};
-	int ret = 0;
+	return p487_pcm_appcfg_put(kcontrol, ucontrol, SESSION_TYPE_RX);
+}
 
-	ret = msm_pcm_routing_get_stream_app_type_cfg(fe_id, session_type,
-						      &be_id, &cfg_data);
-	if (ret < 0) {
-		pr_err("%s: msm_pcm_routing_get_stream_app_type_cfg failed returned %d\n",
-			__func__, ret);
-		goto done;
-	}
+static int p487_pcm_appcfg_capture_put(struct snd_kcontrol *kcontrol,
+				      struct snd_ctl_elem_value *ucontrol)
+{
+	return p487_pcm_appcfg_put(kcontrol, ucontrol, SESSION_TYPE_TX);
+}
 
-	ucontrol->value.integer.value[0] = cfg_data.app_type;
-	ucontrol->value.integer.value[1] = cfg_data.acdb_dev_id;
-	ucontrol->value.integer.value[2] = cfg_data.sample_rate;
-	ucontrol->value.integer.value[3] = be_id;
-	ucontrol->value.integer.value[4] = cfg_data.copp_token;
-	ucontrol->value.integer.value[5] = cfg_data.bit_width;
-	pr_debug("%s: fe_id- %llu session_type- %d be_id- %d app_type- %d acdb_dev_id- %d"
-		"sample_rate- %d copp_token- %d bit_width- %d\n",
-		__func__, fe_id, session_type, be_id, cfg_data.app_type, cfg_data.acdb_dev_id,
-		cfg_data.sample_rate, cfg_data.copp_token, cfg_data.bit_width);
-done:
-	return ret;
+static int p487_pcm_appcfg_playback_get(struct snd_kcontrol *kcontrol,
+				       struct snd_ctl_elem_value *ucontrol)
+{
+	return p487_pcm_appcfg_get(kcontrol, ucontrol, SESSION_TYPE_RX);
+}
+
+static int p487_pcm_appcfg_capture_get(struct snd_kcontrol *kcontrol,
+				      struct snd_ctl_elem_value *ucontrol)
+{
+	return p487_pcm_appcfg_get(kcontrol, ucontrol, SESSION_TYPE_TX);
 }
 
 static int msm_pcm_add_app_type_controls(struct snd_soc_pcm_runtime *rtd)
 {
+	struct snd_soc_component *component = snd_soc_rtdcom_lookup(rtd, DRV_NAME);
 	struct snd_pcm *pcm = rtd->pcm;
-	struct snd_pcm_usr *app_type_info;
-	struct snd_kcontrol *kctl;
-	const char *playback_mixer_ctl_name	= "Audio Stream";
-	const char *capture_mixer_ctl_name	= "Audio Stream Capture";
-	const char *deviceNo		= "NN";
-	const char *suffix		= "App Type Cfg";
-	int ctl_len, ret = 0;
+	int stream, rc;
+	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+	struct snd_kcontrol_new ctl = {
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE,
+		.info = p487_pcm_appcfg_info,
+		.private_value = rtd->dai_link->id,
+		.name = name,
+		.device = pcm->device,
+	};
 
-	if (pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream) {
-		ctl_len = strlen(playback_mixer_ctl_name) + 1 +
-				strlen(deviceNo) + 1 + strlen(suffix) + 1;
-		pr_debug("%s: Playback app type cntrl add\n", __func__);
-		ret = snd_pcm_add_usr_ctls(pcm, SNDRV_PCM_STREAM_PLAYBACK,
-					NULL, 1, ctl_len, rtd->dai_link->id,
-					&app_type_info);
-		if (ret < 0) {
-			pr_err("%s: playback app type cntrl add failed: %d\n",
-				__func__, ret);
-			return ret;
+	if (!component)
+		return -ENODEV;
+	for_each_pcm_streams(stream) {
+		if (!pcm->streams[stream].substream)
+			continue;
+		if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
+			snprintf(name, sizeof(name), "Audio Stream %d App Type Cfg",
+				 pcm->device);
+			ctl.put = p487_pcm_appcfg_playback_put;
+			ctl.get = p487_pcm_appcfg_playback_get;
+		} else {
+			snprintf(name, sizeof(name), "Audio Stream Capture %d App Type Cfg",
+				 pcm->device);
+			ctl.put = p487_pcm_appcfg_capture_put;
+			ctl.get = p487_pcm_appcfg_capture_get;
 		}
-		kctl = app_type_info->kctl;
-		snprintf(kctl->id.name, ctl_len, "%s %d %s",
-			playback_mixer_ctl_name, rtd->pcm->device, suffix);
-		kctl->put = msm_pcm_playback_app_type_cfg_ctl_put;
-		kctl->get = msm_pcm_playback_app_type_cfg_ctl_get;
+		rc = snd_soc_add_component_controls(component, &ctl, 1);
+		if (rc)
+			return rc;
 	}
-
-	if (pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream) {
-		ctl_len = strlen(capture_mixer_ctl_name) + 1 +
-				strlen(deviceNo) + 1 + strlen(suffix) + 1;
-		pr_debug("%s: Capture app type cntrl add\n", __func__);
-		ret = snd_pcm_add_usr_ctls(pcm, SNDRV_PCM_STREAM_CAPTURE,
-					NULL, 1, ctl_len, rtd->dai_link->id,
-					&app_type_info);
-		if (ret < 0) {
-			pr_err("%s: capture app type cntrl add failed: %d\n",
-				__func__, ret);
-			return ret;
-		}
-		kctl = app_type_info->kctl;
-		snprintf(kctl->id.name, ctl_len, "%s %d %s",
-			capture_mixer_ctl_name, rtd->pcm->device, suffix);
-		kctl->put = msm_pcm_capture_app_type_cfg_ctl_put;
-		kctl->get = msm_pcm_capture_app_type_cfg_ctl_get;
-	}
-
 	return 0;
 }
-#else
-static int msm_pcm_add_app_type_controls(struct snd_soc_pcm_runtime *rtd)
-{
-	return 0;
-}
-#endif /* CONFIG_AUDIO_QGKI */
 
 static struct msm_pcm_channel_mixer *msm_pcm_get_chmixer(
 			struct msm_plat_data *pdata,
@@ -3493,9 +3428,11 @@ static int msm_pcm_add_controls(struct snd_soc_pcm_runtime *rtd)
 	if (ret)
 		pr_err("%s: pcm add controls failed:%d\n", __func__, ret);
 	ret = msm_pcm_add_app_type_controls(rtd);
-	if (ret)
+	if (ret) {
 		pr_err("%s: pcm add app type controls failed:%d\n",
 			__func__, ret);
+		return ret;
+	}
 	ret = msm_pcm_add_channel_mixer_controls(rtd);
 	if (ret)
 		pr_err("%s: pcm add channel mixer controls failed:%d\n",
