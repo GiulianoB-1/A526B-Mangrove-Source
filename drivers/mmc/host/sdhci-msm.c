@@ -20,6 +20,7 @@
 #include <linux/interconnect.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/reset.h>
+#include <linux/debugfs.h>
 
 #include "sdhci-pltfm.h"
 #include "cqhci.h"
@@ -271,6 +272,8 @@ struct sdhci_msm_host {
 	bool a52_sd1;
 	int sd1_power_error;
 	bool sd1_irq_owned;
+	atomic_t sd2_crc, sd2_timeout, sd2_retune, sd2_cmd;
+	bool sd2_clock_logged;
 	struct pinctrl *sd1_pins;
 	struct pinctrl_state *sd1_active, *sd1_sleep;
 	struct platform_device *pdev;
@@ -393,6 +396,12 @@ static void msm_set_clock_rate_for_bus_mode(struct sdhci_host *host,
 		dev_err(mmc_dev(host->mmc), "A52 SDHC clock exceeds 50MHz\n");
 	}
 	msm_host->clk_rate = clock;
+	if (msm_host->a52_sd1 && clock == 50000000 && !msm_host->sd2_clock_logged) {
+		msm_host->sd2_clock_logged = true;
+		dev_info(mmc_dev(host->mmc), "A52 SDHC clk req=%u core_actual=%lu iface_actual=%lu max_seg=%u max_req=%u\n",
+			clock, clk_get_rate(core_clk), clk_get_rate(msm_host->bulk_clks[1].clk),
+			host->mmc->max_segs, host->mmc->max_req_size);
+	}
 	pr_debug("%s: Setting clock at rate %lu at timing %d\n",
 		 mmc_hostname(host->mmc), clk_get_rate(core_clk),
 		 curr_ios.timing);
@@ -1207,6 +1216,8 @@ static int sdhci_msm_execute_tuning(struct mmc_host *mmc, u32 opcode)
 	const struct sdhci_msm_offset *msm_offset = msm_host->offset;
 	u32 config;
 
+	if (msm_host->a52_sd1)
+		atomic_inc(&msm_host->sd2_retune);
 	if (!sdhci_msm_is_tuning_needed(host)) {
 		msm_host->use_cdr = false;
 		sdhci_msm_set_cdr(host, false);
@@ -2228,6 +2239,26 @@ static u32 sdhci_msm_cqe_irq(struct sdhci_host *host, u32 intmask)
 {
 	int cmd_error = 0;
 	int data_error = 0;
+	struct sdhci_msm_host *msm = sdhci_pltfm_priv(sdhci_priv(host));
+
+	if (msm->a52_sd1) {
+		u32 errors = intmask & (SDHCI_INT_CRC | SDHCI_INT_DATA_CRC | SDHCI_INT_TIMEOUT |
+			SDHCI_INT_DATA_TIMEOUT | SDHCI_INT_END_BIT | SDHCI_INT_INDEX |
+			SDHCI_INT_DATA_END_BIT | SDHCI_INT_AUTO_CMD_ERR | SDHCI_INT_ADMA_ERROR);
+		if (intmask & (SDHCI_INT_CRC | SDHCI_INT_DATA_CRC))
+			atomic_inc(&msm->sd2_crc);
+		if (intmask & (SDHCI_INT_TIMEOUT | SDHCI_INT_DATA_TIMEOUT))
+			atomic_inc(&msm->sd2_timeout);
+		if (intmask & SDHCI_INT_RETUNE)
+			atomic_inc(&msm->sd2_retune);
+		if (errors) {
+			unsigned int op = host->cmd ? host->cmd->opcode : host->data_cmd ?
+				host->data_cmd->opcode : SDHCI_GET_CMD(sdhci_readw(host, SDHCI_COMMAND));
+			dev_warn_ratelimited(mmc_dev(host->mmc), "A52 SDHC ERR opcode=%u mask=%#x count=%d crc=%d timeout=%d retune=%d\n",
+				op, errors, atomic_inc_return(&msm->sd2_cmd), atomic_read(&msm->sd2_crc),
+				atomic_read(&msm->sd2_timeout), atomic_read(&msm->sd2_retune));
+		}
+	}
 
 	if (!sdhci_cqe_irq(host, intmask, &cmd_error, &data_error))
 		return intmask;
@@ -3097,7 +3128,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
 	pm_runtime_set_autosuspend_delay(&pdev->dev,
-					 MSM_MMC_AUTOSUSPEND_DELAY_MS);
+					 a52_sd1 ? 100 : MSM_MMC_AUTOSUSPEND_DELAY_MS);
 	pm_runtime_use_autosuspend(&pdev->dev);
 
 	host->mmc_host_ops.start_signal_voltage_switch =
@@ -3131,6 +3162,12 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	if (ret)
 		goto pm_runtime_disable;
 
+	if (a52_sd1 && !IS_ERR_OR_NULL(host->mmc->debugfs_root)) {
+		debugfs_create_atomic_t("a52_crc", 0444, host->mmc->debugfs_root, &msm_host->sd2_crc);
+		debugfs_create_atomic_t("a52_timeout", 0444, host->mmc->debugfs_root, &msm_host->sd2_timeout);
+		debugfs_create_atomic_t("a52_retune", 0444, host->mmc->debugfs_root, &msm_host->sd2_retune);
+		debugfs_create_atomic_t("a52_errors", 0444, host->mmc->debugfs_root, &msm_host->sd2_cmd);
+	}
 	if (a52_sd1)
 		dev_info(&pdev->dev, "A52 SDHC probe rc=0 clk_iface=%lu clk_core=%lu vmmc=%d vqmmc=%d\n",
 			clk_get_rate(msm_host->bulk_clks[1].clk), clk_get_rate(msm_host->bulk_clks[0].clk),
@@ -3204,11 +3241,7 @@ static __maybe_unused int sdhci_msm_runtime_suspend(struct device *dev)
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
 
-	if (msm_host->a52_sd1) {
-		int ret = sdhci_msm_set_pincfg(msm_host, false);
-		if (ret)
-			return ret;
-	}
+	/* TG runtime suspend leaves rail and pin state to MMC power transitions. */
 	/* Drop the performance vote */
 	dev_pm_opp_set_rate(dev, 0);
 	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
@@ -3248,20 +3281,42 @@ static __maybe_unused int sdhci_msm_runtime_resume(struct device *dev)
 		return ret;
 	}
 
-	if (msm_host->a52_sd1) {
-		ret = sdhci_msm_set_pincfg(msm_host, true);
-		if (ret) {
-			clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks), msm_host->bulk_clks);
-			return ret;
-		}
+	if (msm_host->a52_sd1)
 		return 0;
-	}
 	return sdhci_msm_ice_resume(msm_host);
 }
 
+/* MMC SD bus suspend already deselects and powers off, then reinitializes
+ * on resume. Do not force KEEP_POWER for removable SD or double-vote rails. */
+static int __maybe_unused a52_sdhci_system_suspend(struct device *dev)
+{
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	struct sdhci_msm_host *msm = sdhci_pltfm_priv(sdhci_priv(host));
+	int rc = pm_runtime_force_suspend(dev);
+
+	if (msm->a52_sd1)
+		dev_info_ratelimited(dev, "A52 SDHC suspend vmmc=%d vqmmc=%d rc=%d crc=%d timeout=%d retune=%d\n",
+			host->mmc->regulator_enabled ? regulator_get_voltage(host->mmc->supply.vmmc) : 0,
+			msm->vqmmc_enabled ? regulator_get_voltage(host->mmc->supply.vqmmc) : 0,
+			rc, atomic_read(&msm->sd2_crc), atomic_read(&msm->sd2_timeout), atomic_read(&msm->sd2_retune));
+	return rc;
+}
+
+static int __maybe_unused a52_sdhci_system_resume(struct device *dev)
+{
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	struct sdhci_msm_host *msm = sdhci_pltfm_priv(sdhci_priv(host));
+	int rc = pm_runtime_force_resume(dev);
+
+	if (msm->a52_sd1)
+		dev_info_ratelimited(dev, "A52 SDHC resume rc=%d card=%s\n", rc,
+			host->mmc->ops->get_cd(host->mmc) > 0 ? "present" : "absent");
+	return rc;
+}
+
 static const struct dev_pm_ops sdhci_msm_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(a52_sdhci_system_suspend,
+				a52_sdhci_system_resume)
 	SET_RUNTIME_PM_OPS(sdhci_msm_runtime_suspend,
 			   sdhci_msm_runtime_resume,
 			   NULL)

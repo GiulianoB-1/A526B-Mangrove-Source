@@ -4,9 +4,9 @@ import argparse, gzip, hashlib, json, subprocess
 from pathlib import Path
 from p480_boot_repack import parse_boot
 
-BASE = "b6f92e1e0ca89fa637628d16f58c89ff71fb8bfb"
+BASE = "b962f8b761c813ceceec6d41ff5f85c028ba8a4a"
 p = argparse.ArgumentParser()
-p.add_argument("--variant", choices=["P488-CMDLINE", "P487-PROBE", "SD1"], required=True)
+p.add_argument("--variant", choices=["P488-CMDLINE", "P487-PROBE", "SD2"], required=True)
 p.add_argument("--source", required=True)
 args = p.parse_args()
 pkg = Path("package/A3C")
@@ -56,9 +56,11 @@ elif args.variant == "P487-PROBE":
 else:
     assert "CONFIG_MMC_SDHCI_MSM=y" in cfg
     assert "CONFIG_SND_SOC_TAS256x=y" not in cfg
-    for marker in (b"A52 SDHC refuse sdhc1", b"A52 SDHC R02_NATIVE_DT", b"A52 SDHC cleanup", b"A52 SDHC block ro=1"):
+    for marker in (b"A52 SDHC refuse sdhc1", b"A52 SDHC R02_NATIVE_DT", b"A52 SDHC cleanup", b"A52 SDHC ERR", b"A52 SDHC suspend", b"A52 SDHC clk req="):
         assert marker in native, marker
     assert not any(x.startswith("drivers/regulator/") for x in changed)
+    assert git("diff", BASE, args.source, "--", "drivers/mmc/core", "include/linux/mmc/host.h") == ""
+    assert "a52_sd1_ro" not in Path("drivers/mmc/host/sdhci-msm.c").read_text()
 assert not any(x.endswith((".dts", ".dtsi", ".dtb", ".dtbo")) for x in changed)
 out = pkg / (args.variant + ".boot.img")
 staged.rename(out)
