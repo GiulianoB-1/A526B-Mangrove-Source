@@ -1,7 +1,7 @@
 {
   "ancestry_strict_only": true,
   "flash_authorized": false,
-  "kernel_config_sha256": "ab54c4c0b19561e13fe71f9896a72e169cd6472c0001dad0435a0a2f84b1dcd7",
+  "kernel_config_sha256": "b289a4bc1eade3d61e125e4d659f2bdbf8e2df0f2dce25f242781ca81f86e887",
   "missing_required": [],
   "p480_source_materialized": true,
   "parent_baseline_commit": "55babd9c651375580b3c5c10d7f37ac6213e005c",
