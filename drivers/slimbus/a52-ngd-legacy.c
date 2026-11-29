@@ -25,6 +25,8 @@
 #define A52_BAM_PIPES	0x1008
 #define A52_BAM_EE1	0x400c
 #define A52_SID		0x1026
+/* OF resolver reserves 0xdeadbeef as an illegal phandle. */
+#define A52_BAD_PHANDLE	0xdeadbeefU
 
 struct a52_ngd_graph {
 	struct of_changeset changes;
@@ -230,7 +232,7 @@ static int a52_register_graph(void)
 		ret = -EINVAL;
 		goto out_legacy;
 	}
-	existing = of_get_child_by_name(parent, "a52-slim-ngd@3ac0000");
+	existing = of_get_child_by_name(parent, "a52-slim-ngd");
 	if (existing) {
 		of_node_put(existing);
 		ret = -EEXIST;
@@ -281,7 +283,16 @@ static int a52_register_graph(void)
 				get_device(&pdev->dev);
 		}
 		if (pdev) {
+			bool bound;
+
+			device_lock(&pdev->dev);
+			bound = !!pdev->dev.driver;
+			device_unlock(&pdev->dev);
 			put_device(&pdev->dev);
+			if (!bound) {
+				ret = -EPROBE_DEFER;
+				goto out_revert;
+			}
 			pr_info("P490 NGD_ADAPTER rc=0\n");
 			/* Built-in graph stays alive for kernel lifetime. */
 			of_node_put(parent);
@@ -290,6 +301,7 @@ static int a52_register_graph(void)
 		}
 		ret = -ENODEV;
 	}
+out_revert:
 	/* An attach notifier can fail after the nodes are already live. */
 	if (!of_node_check_flag(graph.node[0], OF_DETACHED)) {
 		if (of_changeset_revert(&graph.changes)) {
@@ -357,9 +369,9 @@ static int a52_bam_phandle(u32 *handle)
 	if (IS_ENABLED(CONFIG_OF_OVERLAY))
 		return -EOPNOTSUPP;
 	for_each_of_allnodes(np)
-		if (np->phandle > max && np->phandle != OF_PHANDLE_ILLEGAL)
+		if (np->phandle > max && np->phandle != A52_BAD_PHANDLE)
 			max = np->phandle;
-	if (max >= OF_PHANDLE_ILLEGAL - 1)
+	if (max >= U32_MAX - 1 || max + 1 == A52_BAD_PHANDLE)
 		return -ENOSPC;
 	*handle = max + 1;
 	return 0;
@@ -404,7 +416,7 @@ int a52_ngd_bam_prepare(struct device *dev, u32 status,
 		ret = -EINVAL;
 		goto out_legacy;
 	}
-	found = of_get_child_by_name(parent, "a52-slim-bam@3a84000");
+	found = of_get_child_by_name(parent, "a52-slim-bam");
 	if (found) {
 		of_node_put(found);
 		ret = -EEXIST;
