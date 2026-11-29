@@ -1,0 +1,51 @@
+name: P491 PERF1 authenticated SPK5 boot package (NO FLASH)
+on:
+  push:
+    branches: ['review/perf1-package']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Authenticate exact successful SPK5 and PERF1 artifact ZIPs
+        run: |
+          set -Eeuo pipefail
+          mkdir inputs
+          for pair in 'spk5 15325138413' 'perf1 15328230602'; do
+            read -r name id <<< "$pair"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > "inputs/$name.json"
+            curl --fail --silent --show-error --location --retry 3 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" \
+              -o "inputs/$name.zip"
+          done
+          printf '%s  %s\n' 14ce29c0cd8855ec3ead75679c7145d3959a10e5145bcaf9a0b2899a0e3f0bef inputs/spk5.zip | sha256sum -c -
+          printf '%s  %s\n' b6ca80d3692ff2991b821212d995ff95289b67cd918a1fa794a132a95e5a2af2 inputs/perf1.zip | sha256sum -c -
+      - name: Repack only the accepted Image and prove unchanged container
+        run: |
+          set -Eeuo pipefail
+          python3 -m py_compile ci/perf1_package.py
+          python3 ci/perf1_package.py
+          (cd package && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done > SHA256SUMS && sha256sum -c SHA256SUMS)
+          cat package/kernel-build.txt package/P491-PERF1-config.diff
+          sha256sum package/P491-PERF1.boot.img
+          echo 'Authenticated review candidate only. ROM refpack audit incomplete. NO FLASH.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: P491-PERF1-BOOT-REVIEW-${{ github.sha }}
+          path: package/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 90
