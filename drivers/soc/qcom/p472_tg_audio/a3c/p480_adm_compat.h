@@ -52,9 +52,8 @@ static inline int p480_native_adm_open_v2(int port, int path, int rate,
 		acdbdev_id, session_type, pass_thr, copp_token);
 }
 
-/* The 5.4 matrix mapper adds a frontend ID used in its calibration.
- * The older A3a implementation has no per-FE calibration input. Reject
- * non-default frontends rather than silently shifting the C ABI.
+/* TG ADM has no frontend-specific calibration argument. Preserve its
+ * four-argument ABI for every frontend, including VI-feedback Media2.
  */
 extern int p480_tg_adm_matrix_map(int path, struct route_payload payload_map,
 		int perf_mode, uint32_t passthr_mode)
@@ -64,12 +63,14 @@ static inline int p480_native_adm_matrix_map(int fedai_id, int path,
 		struct route_payload payload_map, int perf_mode,
 		uint32_t passthr_mode)
 {
-	if (fedai_id != 0) {
-		pr_warn_ratelimited("P480 A3c FE-specific ADM calibration unsupported (FE=%d)\\n", fedai_id);
-		return -EOPNOTSUPP;
-	}
-	return p480_tg_adm_matrix_map(path, payload_map, perf_mode,
+	int rc = p480_tg_adm_matrix_map(path, payload_map, perf_mode,
 		passthr_mode);
+
+	if (fedai_id != 0)
+		pr_info_ratelimited("P487 ADM_MAP fe=%d path=%d port0=0x%x rc=%d\n",
+			fedai_id, path, payload_map.num_copps ?
+			payload_map.port_id[0] : 0, rc);
+	return rc;
 }
 
 /* Applied after the genuine 5.4 declaration has been parsed. */
