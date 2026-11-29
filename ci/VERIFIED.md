@@ -71,3 +71,9 @@ Main CI must pass; its rebuilt image is not the original tested artifact. P487 r
 - Pending: loudspeaker/earpiece (P487-PROBE passed separately, SPK1 pending), microSD RW (SD1 RO passed separately, SD2 pending), B2 modem SSR -> IPA notifier miss, B2DIAG 511-byte test, call audio and BT audio. No experimental TAS or SD branch promoted.
 - Known cosmetic limitation: /data f2fs lacks format-time project_quota; no reformat, no kernel workaround or fake ioctl success.
 - Main rebuild distinct from tested image. NO FLASH until Claude reviews.
+
+## SD2: microSD read-write High Speed (hardware confirmed)
+- Tested source: `4391a128b1afcd191afb49ad86efe7eb8a3b2903`; tag `verified/sd2-sdcard-rw-hs` targets this exact commit.
+- Successful build: https://github.com/GiulianoB-1/A526B-Mangrove-Source/actions/runs/46255388312; artifact 15307504423; SD2.boot.img SHA256 `289fa179536e799f60b80bb1200706146b0f8cb0e033b04c8000720aa97a3804`.
+- Confirmed: SDHC1 refused; SDHC2 50MHz actual, 4-bit, 3.0V signalling, VDD 2960000 and VQMMC 2950000 uV; 119GiB SDXC exFAT mounted RW; 256MiB random write/read SHA256 identical after cache drop, reboot and Settings unmount/remount; write ~12MB/s, read ~21MB/s. Seven successful system suspends, six logged rail-off/resume present cycles; cleanup sync succeeded; all four error counters zero, no MMC/exFAT/I/O errors.
+- Limits: High Speed only, not TG SDR104/1.8V (SD3 later); mounted hot-plug untested; 7c4000 permanently refused on lagoon. SPK1 safe fail remains separate. No DT/fstab changes. NO FLASH until review.

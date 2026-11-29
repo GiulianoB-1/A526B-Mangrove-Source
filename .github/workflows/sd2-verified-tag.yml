@@ -1,0 +1,27 @@
+name: Pin verified SD2 source tag
+on:
+  push:
+    branches: [main]
+    paths: ['ci/sd2-verified-trigger.txt']
+permissions:
+  contents: write
+jobs:
+  tag:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create immutable hardware-tested tag
+        run: |
+          set -Eeuo pipefail
+          target=4391a128b1afcd191afb49ad86efe7eb8a3b2903
+          tag=verified/sd2-sdcard-rw-hs
+          git merge-base --is-ancestor "$target" HEAD
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-list -n 1 "$tag")" = "$target"
+          else
+            git tag "$tag" "$target"
+            git push origin "refs/tags/$tag"
+          fi
+          test "$(git ls-remote origin "refs/tags/$tag" | cut -f1)" = "$target"
