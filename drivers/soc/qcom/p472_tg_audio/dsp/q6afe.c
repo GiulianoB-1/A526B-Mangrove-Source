@@ -7735,6 +7735,7 @@ int afe_tas_smartamp_set_calib_data(uint32_t module_id, uint32_t param_id,
 	ret = q6afe_set_params(port, q6audio_get_port_index(port),
 			       NULL, packed_param_data, packed_param_size);
 done:
+	pr_info("TI-SmartPA set_calib_data module 0x%x param 0x%x rc=%d\n", module_id, param_id, ret);
 	kfree(packed_param_data);
 	return ret;
 } EXPORT_SYMBOL(afe_tas_smartamp_set_calib_data);
