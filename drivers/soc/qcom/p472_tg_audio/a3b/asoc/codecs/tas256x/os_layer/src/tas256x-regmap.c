@@ -55,6 +55,14 @@ static dc_detection_data_t s_dc_detect;
 /*For mixer_control implementation*/
 #define MAX_STRING	200
 
+/* Review 6: real I2C-only probe, never expose playback in this image. */
+static bool p487_tas_enabled = true;
+static int __init p487_tas_setup(char *v)
+{
+	return !v || kstrtobool(v, &p487_tas_enabled) ? -EINVAL : 0;
+}
+early_param("a52_audio.tas", p487_tas_setup);
+
 static const char *dts_tag[][3] = {
 	{
 		"ti,left-channel",
@@ -87,9 +95,10 @@ static int tas256x_regmap_write(void *plat_data, unsigned int i2c_addr,
 	if (platform_data->i2c_suspend)
 		return ERROR_I2C_SUSPEND;
 
-	platform_data->client->addr = i2c_addr;
+	if (i2c_addr != 0x4c && i2c_addr != 0x4d)
+		return -EINVAL;
 	while (retry_count--) {
-		nResult = regmap_write(platform_data->regmap, reg,
+		nResult = regmap_write((i2c_addr == 0x4d ? platform_data->left_regmap : platform_data->regmap), reg,
 			value);
 		if (nResult >= 0)
 			break;
@@ -113,9 +122,10 @@ static int tas256x_regmap_bulk_write(void *plat_data, unsigned int i2c_addr,
 	if (platform_data->i2c_suspend)
 		return ERROR_I2C_SUSPEND;
 
-	platform_data->client->addr = i2c_addr;
+	if (i2c_addr != 0x4c && i2c_addr != 0x4d)
+		return -EINVAL;
 	while (retry_count--) {
-		nResult = regmap_bulk_write(platform_data->regmap, reg,
+		nResult = regmap_bulk_write((i2c_addr == 0x4d ? platform_data->left_regmap : platform_data->regmap), reg,
 			 pData, nLength);
 		if (nResult >= 0)
 			break;
@@ -138,9 +148,10 @@ static int tas256x_regmap_read(void *plat_data, unsigned int i2c_addr,
 	if (platform_data->i2c_suspend)
 		return ERROR_I2C_SUSPEND;
 
-	platform_data->client->addr = i2c_addr;
+	if (i2c_addr != 0x4c && i2c_addr != 0x4d)
+		return -EINVAL;
 	while (retry_count--) {
-		nResult = regmap_read(platform_data->regmap, reg,
+		nResult = regmap_read((i2c_addr == 0x4d ? platform_data->left_regmap : platform_data->regmap), reg,
 			value);
 		if (nResult >= 0)
 			break;
@@ -164,9 +175,10 @@ static int tas256x_regmap_bulk_read(void *plat_data, unsigned int i2c_addr,
 	if (platform_data->i2c_suspend)
 		return ERROR_I2C_SUSPEND;
 
-	platform_data->client->addr = i2c_addr;
+	if (i2c_addr != 0x4c && i2c_addr != 0x4d)
+		return -EINVAL;
 	while (retry_count--) {
-		nResult = regmap_bulk_read(platform_data->regmap, reg,
+		nResult = regmap_bulk_read((i2c_addr == 0x4d ? platform_data->left_regmap : platform_data->regmap), reg,
 			 pData, nLength);
 		if (nResult >= 0)
 			break;
@@ -190,9 +202,10 @@ static int tas256x_regmap_update_bits(void *plat_data, unsigned int i2c_addr,
 	if (platform_data->i2c_suspend)
 		return ERROR_I2C_SUSPEND;
 
-	platform_data->client->addr = i2c_addr;
+	if (i2c_addr != 0x4c && i2c_addr != 0x4d)
+		return -EINVAL;
 	while (retry_count--) {
-		nResult = regmap_update_bits(platform_data->regmap, reg,
+		nResult = regmap_update_bits((i2c_addr == 0x4d ? platform_data->left_regmap : platform_data->regmap), reg,
 			mask, value);
 		if (nResult >= 0)
 			break;
@@ -958,44 +971,23 @@ static void tas256x_hw_reset(struct tas256x_priv *p_tas256x)
 
 void tas256x_enable_irq(struct tas256x_priv *p_tas256x, bool enable)
 {
-	static int irq_enabled[2] = {0};
-	struct irq_desc *desc = NULL;
-	struct linux_platform *plat_data = NULL;
-	int i = 0;
+	struct linux_platform *plat = p_tas256x->platform_data;
+	int i;
 
-	plat_data = (struct linux_platform *) p_tas256x->platform_data;
-	if (enable) {
-		if (p_tas256x->mb_irq_eable)
-			return;
-		for (i = 0; i < p_tas256x->mn_channels; i++) {
-			if (gpio_is_valid(p_tas256x->devs[i]->mn_irq_gpio) &&
-				irq_enabled[i] == 0) {
-				if (i == 0) {
-					desc = irq_to_desc(
-						p_tas256x->devs[i]->mn_irq);
-					if (desc && desc->depth > 0)
-						enable_irq(
-							p_tas256x->devs[i]->mn_irq);
-					else
-						dev_info(plat_data->dev,
-							"### irq already enabled");
-				} else {
-					enable_irq(p_tas256x->devs[i]->mn_irq);
-				}
-				irq_enabled[i] = 1;
-			}
-		}
-		p_tas256x->mb_irq_eable = true;
-	} else {
-		for (i = 0; i < p_tas256x->mn_channels; i++) {
-			if (gpio_is_valid(p_tas256x->devs[i]->mn_irq_gpio)
-					&& irq_enabled[i] == 1) {
-				disable_irq_nosync(p_tas256x->devs[i]->mn_irq);
-				irq_enabled[i] = 0;
-			}
-		}
-		p_tas256x->mb_irq_eable = false;
+	mutex_lock(&plat->irq_lock);
+	if (plat->stopping || p_tas256x->mb_irq_eable == enable)
+		goto out;
+	for (i = 0; i < p_tas256x->mn_channels; i++) {
+		if (!plat->irq_requested[i])
+			continue;
+		if (enable)
+			enable_irq(p_tas256x->devs[i]->mn_irq);
+		else
+			disable_irq_nosync(p_tas256x->devs[i]->mn_irq);
 	}
+	p_tas256x->mb_irq_eable = enable;
+out:
+	mutex_unlock(&plat->irq_lock);
 }
 
 static void irq_work_routine(struct work_struct *work)
@@ -1009,17 +1001,17 @@ static void irq_work_routine(struct work_struct *work)
 #if IS_ENABLED(CONFIG_TAS256X_CODEC)
 	mutex_lock(&p_tas256x->codec_lock);
 #endif
-	if (plat_data->mb_runtime_suspend) {
+	if (READ_ONCE(plat_data->stopping) || plat_data->mb_runtime_suspend) {
 		pr_info("%s, Runtime Suspended\n", __func__);
 		goto end;
 	}
 	/*Logical Layer IRQ function, return is ignored*/
 	tas256x_irq_work_func(p_tas256x);
 
+end:
 #if IS_ENABLED(CONFIG_TAS256X_CODEC)
 	mutex_unlock(&p_tas256x->codec_lock);
 #endif
-end:
 	return;
 }
 
@@ -1033,8 +1025,9 @@ static void init_work_routine(struct work_struct *work)
 #if IS_ENABLED(CONFIG_TAS256X_CODEC)
 	mutex_lock(&p_tas256x->codec_lock);
 #endif
-	/*Init Work Function. return is ignored*/
-	tas256x_init_work_func(p_tas256x);
+	/* No restart during teardown or suspend. */
+	if (!READ_ONCE(plat_data->stopping) && !plat_data->mb_runtime_suspend)
+		tas256x_init_work_func(p_tas256x);
 
 #if IS_ENABLED(CONFIG_TAS256X_CODEC)
 	mutex_unlock(&p_tas256x->codec_lock);
@@ -1048,6 +1041,8 @@ static irqreturn_t tas256x_irq_handler(int irq, void *dev_id)
 
 	plat_data = (struct linux_platform *) p_tas256x->platform_data;
 	/* get IRQ status after 100 ms */
+	if (READ_ONCE(plat_data->stopping) || !READ_ONCE(plat_data->probe_ready))
+		return IRQ_HANDLED;
 	schedule_delayed_work(&p_tas256x->irq_work, msecs_to_jiffies(100));
 	return IRQ_HANDLED;
 }
@@ -1061,10 +1056,8 @@ static int tas256x_runtime_suspend(struct tas256x_priv *p_tas256x)
 
 	plat_data->mb_runtime_suspend = true;
 
-	if (delayed_work_pending(&p_tas256x->irq_work)) {
-		dev_dbg(plat_data->dev, "cancel IRQ work\n");
-		cancel_delayed_work_sync(&p_tas256x->irq_work);
-	}
+	/* Caller may hold codec_lock; synchronous cancellation can deadlock. */
+	cancel_delayed_work(&p_tas256x->irq_work);
 
 	return 0;
 }
@@ -1087,7 +1080,7 @@ static int tas256x_pm_suspend(struct device *dev)
 	struct linux_platform *plat_data = NULL;
 
 	if (!p_tas256x) {
-		dev_err(plat_data->dev, "drvdata is NULL\n");
+		dev_err(dev, "drvdata is NULL\n");
 		return -EINVAL;
 	}
 	plat_data = (struct linux_platform *) p_tas256x->platform_data;
@@ -1104,7 +1097,7 @@ static int tas256x_pm_resume(struct device *dev)
 	struct linux_platform *plat_data = NULL;
 
 	if (!p_tas256x) {
-		dev_err(plat_data->dev, "drvdata is NULL\n");
+		dev_err(dev, "drvdata is NULL\n");
 		return -EINVAL;
 	}
 	plat_data = (struct linux_platform *) p_tas256x->platform_data;
@@ -1122,7 +1115,8 @@ struct tas256x_priv *g_p_tas256x;
 void tas256x_software_reset(void *prv_data)
 {
 	pr_info("[TI-SmartPA:%s]\n", __func__);
-	schedule_delayed_work(&g_p_tas256x->dc_work, msecs_to_jiffies(10));
+	if (g_p_tas256x)
+		schedule_delayed_work(&g_p_tas256x->dc_work, msecs_to_jiffies(10));
 }
 
 static void dc_work_routine(struct work_struct *work)
@@ -1135,7 +1129,8 @@ static void dc_work_routine(struct work_struct *work)
 #if IS_ENABLED(CONFIG_TAS256X_CODEC)
 	mutex_lock(&p_tas256x->codec_lock);
 #endif
-	tas256x_dc_work_func(p_tas256x, s_dc_detect.channel);
+	if (!READ_ONCE(plat_data->stopping) && !plat_data->mb_runtime_suspend)
+		tas256x_dc_work_func(p_tas256x, READ_ONCE(s_dc_detect.channel));
 
 #if IS_ENABLED(CONFIG_TAS256X_CODEC)
 	mutex_unlock(&p_tas256x->codec_lock);
@@ -1150,7 +1145,8 @@ void schedule_init_work(struct tas256x_priv *p_tas256x)
 	struct linux_platform *plat_data = NULL;
 
 	plat_data = (struct linux_platform *) p_tas256x->platform_data;
-	schedule_delayed_work(&p_tas256x->init_work, msecs_to_jiffies(50));
+	if (!READ_ONCE(plat_data->stopping))
+		schedule_delayed_work(&p_tas256x->init_work, msecs_to_jiffies(50));
 }
 
 static int tas256x_parse_dt(struct device *dev,
@@ -1172,16 +1168,19 @@ static int tas256x_parse_dt(struct device *dev,
 			p_tas256x->mn_channels);
 	}
 
+	if (p_tas256x->mn_channels != 2)
+		return -EINVAL;
 	/*the device structures array*/
 	p_tas256x->devs =
-		kmalloc(p_tas256x->mn_channels * sizeof(struct tas_device *),
+		devm_kcalloc(dev, p_tas256x->mn_channels, sizeof(struct tas_device *),
 			GFP_KERNEL);
+	if (!p_tas256x->devs)
+		return -ENOMEM;
 	for (i = 0; i < p_tas256x->mn_channels; i++) {
-		p_tas256x->devs[i] = kmalloc(sizeof(struct tas_device),
+		p_tas256x->devs[i] = devm_kzalloc(dev, sizeof(struct tas_device),
 					GFP_KERNEL);
 		if (p_tas256x->devs[i] == NULL) {
-			rc = -1;
-			break;
+			return -ENOMEM;
 		}
 
 		rc = of_property_read_u32(np, dts_tag[i][0],
@@ -1220,11 +1219,20 @@ static int tas256x_parse_dt(struct device *dev,
 				dts_tag[i][2],
 				p_tas256x->devs[i]->mn_irq_gpio);
 		}
+		if (p_tas256x->devs[i]->mn_reset_gpio == -EPROBE_DEFER ||
+		    p_tas256x->devs[i]->mn_irq_gpio == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		if (p_tas256x->devs[i]->mn_addr != (i ? 0x4c : 0x4d))
+			return -EINVAL;
 		p_tas256x->devs[i]->spk_control = 1;
 	}
 
 	if (rc)
 		goto EXIT;
+	/* R02 provides one shared reset and one shared IRQ on channel 0. */
+	if (!gpio_is_valid(p_tas256x->devs[0]->mn_reset_gpio) ||
+	    !gpio_is_valid(p_tas256x->devs[0]->mn_irq_gpio))
+		return -EINVAL;
 
 	rc = of_property_read_u32(np, "ti,frame-start",
 		&p_tas256x->mn_frame_start);
@@ -1303,22 +1311,57 @@ static int tas256x_parse_dt(struct device *dev,
 			p_tas256x->mn_vbat);
 		p_tas256x->curr_mn_vbat = p_tas256x->mn_vbat;
 	}
-#if IS_ENABLED(CONFIG_TAS25XX_ALGO)
-	/* Needs to be enabled always */
-	tas25xx_parse_algo_dt(np);
-#endif /*CONFIG_TAS25XX_ALGO*/
+	/* Probe-only image: no algorithm initialization or EFS access. */
 EXIT:
 	return rc;
+}
+
+/* Real bus readback, independently for each channel. No DSP or stream. */
+static int p487_probe_shutdown(struct tas256x_priv *tas)
+{
+	struct linux_platform *plat = tas->platform_data;
+	int i, rc, result = 0;
+	unsigned int reg;
+
+	for (i = 0; i < tas->mn_channels; i++) {
+		enum channel ch = i ? channel_right : channel_left;
+		rc = tas256x_set_power_shutdown(tas, ch);
+		if (!rc)
+			rc = tas256x_iv_sense_enable_set(tas, 0, ch);
+		reg = 0;
+		if (!rc)
+			rc = tas->read(tas, ch, TAS256X_POWERCONTROL, &reg);
+		if (!rc && (reg & TAS256X_POWERCONTROL_OPERATIONALMODE10_MASK) !=
+		    TAS256X_POWERCONTROL_OPERATIONALMODE10_SHUTDOWN)
+			rc = -EIO;
+		dev_info(plat->dev, "P487 TAS PROBE_POWER addr=0x%02x chip=0x%02x reg=0x%02x rc=%d\n",
+			tas->devs[i]->mn_addr, tas->devs[i]->mn_chip_id, reg, rc);
+		if (rc && !result)
+			result = rc;
+	}
+	if (!result) {
+		tas->mb_power_up = false;
+		tas->mn_power_state = TAS256X_POWER_SHUTDOWN;
+	}
+	return result;
 }
 
 static int tas256x_i2c_probe(struct i2c_client *p_client,
 			const struct i2c_device_id *id)
 {
 	struct tas256x_priv *p_tas256x;
-	struct linux_platform *plat_data;
+	struct linux_platform *plat_data = NULL;
 	int n_result = 0;
 	int i = 0;
+	struct i2c_client *left;
+	bool reset_owned = false;
 
+	if (!p487_tas_enabled) {
+		dev_info(&p_client->dev, "P487 TAS PROBE_GATED rc=%d\n", -ENODEV);
+		return -ENODEV;
+	}
+	if (p_client->addr != 0x4c || !p_client->dev.of_node)
+		return -EINVAL;
 	dev_info(&p_client->dev, "Driver Tag: %s\n", TAS256X_DRIVER_TAG);
 	dev_info(&p_client->dev, "%s enter\n", __func__);
 
@@ -1331,7 +1374,7 @@ static int tas256x_i2c_probe(struct i2c_client *p_client,
 
 	plat_data = devm_kzalloc(&p_client->dev,
 		sizeof(struct linux_platform), GFP_KERNEL);
-	if (p_tas256x == NULL) {
+	if (plat_data == NULL) {
 		n_result = -ENOMEM;
 		goto err;
 	}
@@ -1360,7 +1403,22 @@ static int tas256x_i2c_probe(struct i2c_client *p_client,
 		goto err;
 	}
 
+	left = devm_i2c_new_dummy_device(&p_client->dev, p_client->adapter, 0x4d);
+	if (IS_ERR(left))
+		return PTR_ERR(left);
+	plat_data->left_regmap = devm_regmap_init_i2c(left, &tas256x_i2c_regmap);
+	if (IS_ERR(plat_data->left_regmap))
+		return PTR_ERR(plat_data->left_regmap);
 	mutex_init(&p_tas256x->dev_lock);
+	mutex_init(&plat_data->irq_lock);
+#if IS_ENABLED(CONFIG_TAS256X_CODEC)
+	mutex_init(&p_tas256x->codec_lock);
+#endif
+	INIT_DELAYED_WORK(&p_tas256x->irq_work, irq_work_routine);
+	INIT_DELAYED_WORK(&p_tas256x->init_work, init_work_routine);
+#if IS_ENABLED(CONFIG_TAS25XX_ALGO) && IS_ENABLED(CONFIG_PLATFORM_QCOM)
+	INIT_DELAYED_WORK(&p_tas256x->dc_work, dc_work_routine);
+#endif
 	p_tas256x->hw_reset = tas256x_hw_reset;
 	p_tas256x->enable_irq = tas256x_enable_irq;
 	p_tas256x->schedule_init_work = schedule_init_work;
@@ -1370,12 +1428,15 @@ static int tas256x_i2c_probe(struct i2c_client *p_client,
 	plat_data->mn_power_state = TAS256X_POWER_SHUTDOWN;
 #endif
 
-	if (p_client->dev.of_node)
-		tas256x_parse_dt(&p_client->dev, p_tas256x);
+	if (!p_client->dev.of_node)
+		return -EINVAL;
+	n_result = tas256x_parse_dt(&p_client->dev, p_tas256x);
+	if (n_result)
+		goto err;
 
 	for (i = 0; i < p_tas256x->mn_channels; i++) {
 		if (gpio_is_valid(p_tas256x->devs[i]->mn_reset_gpio)) {
-			n_result = gpio_request(
+			n_result = devm_gpio_request(&p_client->dev,
 					p_tas256x->devs[i]->mn_reset_gpio,
 					reset_gpio_label[i]);
 			if (n_result) {
@@ -1383,14 +1444,21 @@ static int tas256x_i2c_probe(struct i2c_client *p_client,
 					"%s: Failed to request gpio %d\n",
 					__func__,
 					p_tas256x->devs[i]->mn_reset_gpio);
-				n_result = -EINVAL;
 				goto err;
 			}
+			if (i == 0)
+				reset_owned = true;
+			n_result = gpio_direction_output(p_tas256x->devs[i]->mn_reset_gpio, 0);
+			if (n_result)
+				goto err;
 		}
 	}
 
 	n_result = tas256x_register_device(p_tas256x);
 	if (n_result < 0)
+		goto err;
+	n_result = p487_probe_shutdown(p_tas256x);
+	if (n_result)
 		goto err;
 
 	for (i = 0; i < p_tas256x->mn_channels; i++) {
@@ -1407,12 +1475,10 @@ static int tas256x_i2c_probe(struct i2c_client *p_client,
 		}
 	}
 
-	INIT_DELAYED_WORK(&p_tas256x->irq_work, irq_work_routine);
-
 	for (i = 0; i < p_tas256x->mn_channels; i++) {
 		if (gpio_is_valid(p_tas256x->devs[i]->mn_irq_gpio)) {
 			n_result =
-				gpio_request(
+				devm_gpio_request(&p_client->dev,
 					p_tas256x->devs[i]->mn_irq_gpio,
 					irq_gpio_label[i]);
 			if (n_result < 0) {
@@ -1423,7 +1489,9 @@ static int tas256x_i2c_probe(struct i2c_client *p_client,
 					p_tas256x->devs[i]->mn_irq_gpio);
 				goto err;
 			}
-			gpio_direction_input(p_tas256x->devs[i]->mn_irq_gpio);
+			n_result = gpio_direction_input(p_tas256x->devs[i]->mn_irq_gpio);
+			if (n_result)
+				goto err;
 			/*tas256x_dev_write(p_tas256x,
 			 *	(i == 0)? channel_left : channel_right,
 			 *	TAS256X_MISCCONFIGURATIONREG0, 0xce);
@@ -1434,6 +1502,10 @@ static int tas256x_i2c_probe(struct i2c_client *p_client,
 			dev_info(plat_data->dev, "irq = %d\n",
 				p_tas256x->devs[i]->mn_irq);
 
+			if (p_tas256x->devs[i]->mn_irq < 0) {
+				n_result = p_tas256x->devs[i]->mn_irq;
+				goto err;
+			}
 			n_result = request_threaded_irq(
 					p_tas256x->devs[i]->mn_irq,
 					tas256x_irq_handler,
@@ -1445,84 +1517,60 @@ static int tas256x_i2c_probe(struct i2c_client *p_client,
 					"request_irq failed, %d\n", n_result);
 				goto err;
 			}
+			plat_data->irq_requested[i] = true;
 			disable_irq_nosync(p_tas256x->devs[i]->mn_irq);
 		}
 	}
 
-	tas256x_enable_irq(p_tas256x, true);
-	INIT_DELAYED_WORK(&p_tas256x->init_work, init_work_routine);
-
-#if IS_ENABLED(CONFIG_TAS256X_CODEC)
-	mutex_init(&p_tas256x->codec_lock);
-	n_result = tas256x_register_codec(p_tas256x);
-	if (n_result < 0) {
-		dev_err(plat_data->dev,
-			"register codec failed, %d\n", n_result);
-		goto err;
-	}
-#endif
-
-#if IS_ENABLED(CONFIG_TAS256X_MISC)
-	mutex_init(&p_tas256x->file_lock);
-	n_result = tas256x_register_misc(p_tas256x);
-	if (n_result < 0) {
-		dev_err(plat_data->dev, "register codec failed %d\n",
-			n_result);
-		goto err;
-	}
-#endif
-
-
-#if IS_ENABLED(CONFIG_TAS25XX_ALGO)
-#if IS_ENABLED(CONFIG_PLATFORM_QCOM)
-	INIT_DELAYED_WORK(&p_tas256x->dc_work, dc_work_routine);
-	g_p_tas256x = p_tas256x;
-	register_tas256x_reset_func(tas256x_software_reset, &s_dc_detect);
-#endif /*CONFIG_PLATFORM_QCOM*/
-#endif /*CONFIG_TAS25XX_ALGO*/
-
+	/* No ASoC component, misc, DC callback or enabled IRQ in this diagnostic.
+	 * QUIN stays filtered; a real I2C bind is the only purpose of this image. */
+	dev_info(&p_client->dev, "P487 TAS MISC_GATED reason=PROBE_REVIEW\n");
+	WRITE_ONCE(plat_data->probe_ready, true);
+	dev_info(&p_client->dev, "P487 TAS PROBE_READY channels=2 left=0x4d right=0x4c shutdown=1\n");
+	return 0;
 
 err:
+	/* All work/locks exist before IRQ registration. Stop producers first. */
+	if (p_tas256x && plat_data && p_tas256x->platform_data &&
+	    p_tas256x->devs) {
+		mutex_lock(&plat_data->irq_lock);
+		WRITE_ONCE(plat_data->stopping, true);
+		mutex_unlock(&plat_data->irq_lock);
+		for (i = 0; i < p_tas256x->mn_channels; i++)
+			if (plat_data->irq_requested[i])
+				free_irq(p_tas256x->devs[i]->mn_irq, p_tas256x);
+		cancel_delayed_work_sync(&p_tas256x->irq_work);
+		cancel_delayed_work_sync(&p_tas256x->init_work);
+#if IS_ENABLED(CONFIG_TAS25XX_ALGO) && IS_ENABLED(CONFIG_PLATFORM_QCOM)
+		cancel_delayed_work_sync(&p_tas256x->dc_work);
+#endif
+	}
+	if (reset_owned) {
+		int reset_rc = gpio_direction_output(p_tas256x->devs[0]->mn_reset_gpio, 0);
+		dev_err(&p_client->dev, "P487 TAS PROBE_FAIL rc=%d reset_assert_rc=%d\n", n_result, reset_rc);
+	}
 	return n_result;
 }
 
 static int tas256x_i2c_remove(struct i2c_client *p_client)
 {
-	int i = 0;
 	struct tas256x_priv *p_tas256x = i2c_get_clientdata(p_client);
-	struct linux_platform *plat_data = NULL;
+	struct linux_platform *plat = p_tas256x->platform_data;
+	int i;
 
-	plat_data = (struct linux_platform *) p_tas256x->platform_data;
-	dev_info(plat_data->dev, "%s\n", __func__);
-
-	/*Cancel all the work routine before exiting*/
+	mutex_lock(&plat->irq_lock);
+	WRITE_ONCE(plat->stopping, true);
+	mutex_unlock(&plat->irq_lock);
+	for (i = 0; i < p_tas256x->mn_channels; i++)
+		if (plat->irq_requested[i])
+			free_irq(p_tas256x->devs[i]->mn_irq, p_tas256x);
 	cancel_delayed_work_sync(&p_tas256x->irq_work);
 	cancel_delayed_work_sync(&p_tas256x->init_work);
+#if IS_ENABLED(CONFIG_TAS25XX_ALGO) && IS_ENABLED(CONFIG_PLATFORM_QCOM)
 	cancel_delayed_work_sync(&p_tas256x->dc_work);
-
-#if IS_ENABLED(CONFIG_TAS256X_CODEC)
-	tas256x_deregister_codec(p_tas256x);
-	mutex_destroy(&p_tas256x->codec_lock);
 #endif
-
-#if IS_ENABLED(CONFIG_TAS256X_MISC)
-	tas256x_deregister_misc(p_tas256x);
-	mutex_destroy(&p_tas256x->file_lock);
-#endif
-
-	mutex_destroy(&p_tas256x->dev_lock);
-
-	for (i = 0; i < p_tas256x->mn_channels; i++) {
-		if (gpio_is_valid(p_tas256x->devs[i]->mn_reset_gpio))
-			gpio_free(p_tas256x->devs[i]->mn_reset_gpio);
-		if (gpio_is_valid(p_tas256x->devs[i]->mn_irq_gpio))
-			gpio_free(p_tas256x->devs[i]->mn_irq_gpio);
-		kfree(p_tas256x->devs[i]);
-	}
-
-	kfree(p_tas256x->devs);
-
-	return 0;
+	/* Hold the shared reset on unbind; no component was published. */
+	return gpio_direction_output(p_tas256x->devs[0]->mn_reset_gpio, 0);
 }
 
 
@@ -1534,6 +1582,7 @@ MODULE_DEVICE_TABLE(i2c, tas256x_i2c_id);
 
 #if defined(CONFIG_OF)
 static const struct of_device_id tas256x_of_match[] = {
+	{ .compatible = "ti,tas256x" },
 	{ .compatible = "ti, tas256x" },
 	{ .compatible = "ti, tas2562" },
 	{ .compatible = "ti, tas2564" },
