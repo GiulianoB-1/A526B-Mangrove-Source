@@ -1,0 +1,27 @@
+name: Pin verified PERF1 ZRAM source tag
+on:
+  push:
+    branches: [main]
+    paths: ['ci/perf1-zram-verified-trigger.txt']
+permissions:
+  contents: write
+jobs:
+  tag:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create immutable hardware-tested tag
+        run: |
+          set -Eeuo pipefail
+          target=5d71e196afcb9b22491114c9520528a9daa99609
+          tag=verified/perf1-zram
+          git merge-base --is-ancestor "$target" HEAD
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-list -n 1 "$tag")" = "$target"
+          else
+            git tag "$tag" "$target"
+            git push origin "refs/tags/$tag"
+          fi
+          test "$(git ls-remote origin "refs/tags/$tag" | cut -f1)" = "$target"
