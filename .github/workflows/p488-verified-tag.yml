@@ -1,0 +1,27 @@
+name: Pin verified P488 source tag
+on:
+  push:
+    branches: [main]
+    paths: ['ci/p488-verified-trigger.txt']
+permissions:
+  contents: write
+jobs:
+  tag:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create immutable hardware-tested tag (no force)
+        run: |
+          set -Eeuo pipefail
+          target=152b999e379b023cd8a47857b895ee313297ca60
+          tag=verified/p488-cmdline-autostart
+          git merge-base --is-ancestor "$target" HEAD
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-list -n 1 "$tag")" = "$target"
+          else
+            git tag "$tag" "$target"
+            git push origin "refs/tags/$tag"
+          fi
+          test "$(git ls-remote origin "refs/tags/$tag" | cut -f1)" = "$target"

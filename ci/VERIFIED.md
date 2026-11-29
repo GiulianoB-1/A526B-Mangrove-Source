@@ -59,3 +59,15 @@ Main rebuild is required after promotion; it is a separate build, not the hardwa
 - Voice Recorder file-save EACCES (storage/MediaProvider suspected, separate from audio).
 
 Main CI must pass; its rebuilt image is not the original tested artifact. P487 remains experimental until hardware-confirmed and reviewed. NO FLASH.
+
+## P488: full bootloader command line and in-kernel autostart
+
+- Hardware-tested source: `152b999e379b023cd8a47857b895ee313297ca60`
+- Verification tag: `verified/p488-cmdline-autostart` (exact tested source).
+- Original successful CI: https://github.com/GiulianoB-1/A526B-Mangrove-Source/actions/runs/45693194194
+- Boot SHA256: `6b8f93cd166b7e9b4170dda1397d853cfc2a49dd79d04c684fda9a551adc2e82` (package CI).
+- Artifact: https://github.com/GiulianoB-1/A526B-Mangrove-Source/actions/runs/45693194194/artifacts/15061755515
+- Confirmed: COMMAND_LINE_SIZE=4096, /proc/cmdline 2947 bytes, all 33 previously truncated args restored, Samsung ro.boot.* parity; SCM -> IPA -> ADSP in-kernel autostart, APR card auto-start, 27/0 routes, C2 log gating, LTE.
+- Pending: loudspeaker/earpiece (P487-PROBE passed separately, SPK1 pending), microSD RW (SD1 RO passed separately, SD2 pending), B2 modem SSR -> IPA notifier miss, B2DIAG 511-byte test, call audio and BT audio. No experimental TAS or SD branch promoted.
+- Known cosmetic limitation: /data f2fs lacks format-time project_quota; no reformat, no kernel workaround or fake ioctl success.
+- Main rebuild distinct from tested image. NO FLASH until Claude reviews.
