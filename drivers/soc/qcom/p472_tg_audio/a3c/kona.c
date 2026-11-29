@@ -7792,6 +7792,9 @@ static bool p480_platform_is_ported(const struct snd_soc_card *card,
 	return false;
 }
 
+#if IS_ENABLED(CONFIG_SND_SOC_TAS256x)
+extern bool a52_p487_tas_ready(void);
+#endif
 static const char *p480_skip_reason(const struct snd_soc_card *card,
 				   const struct snd_soc_dai_link *l)
 {
@@ -7807,9 +7810,16 @@ static const char *p480_skip_reason(const struct snd_soc_card *card,
 	/* TG A52 uses quinary MI2S for the unported TAS256x amplifier.
 	 * Never include this path solely to make the sound card bind.
 	 */
-	if (l->id == MSM_BACKEND_DAI_QUINARY_MI2S_RX ||
-	    l->id == MSM_BACKEND_DAI_QUINARY_MI2S_TX)
+	bool quin = l->id == MSM_BACKEND_DAI_QUINARY_MI2S_RX ||
+	    l->id == MSM_BACKEND_DAI_QUINARY_MI2S_TX;
+	if (quin) {
+#if IS_ENABLED(CONFIG_SND_SOC_TAS256x)
+		if (!a52_p487_tas_ready())
+			return "TAS_PROBE_FAILED";
+#else
 		return "TAS_NOT_PORTED";
+#endif
+	}
 	if (l->ignore)
 		return "NO_HOST_CORE_ABI_NOT_PORTED";
 	for (k = 0; k < ARRAY_SIZE(unsupported); k++)
@@ -7826,7 +7836,7 @@ static const char *p480_skip_reason(const struct snd_soc_card *card,
 
 		if (!codec)
 			continue;
-		if (strstr(codec, "wsa") || strstr(codec, "tas") ||
+		if (strstr(codec, "wsa") || (!quin && strstr(codec, "tas")) ||
 		    strstr(codec, "wcd938x") ||
 		    strstr(codec, "wcd937x") || strstr(codec, "swr-dmic") ||
 		    strstr(codec, "btfmslim") || strstr(codec, "ext-disp") ||

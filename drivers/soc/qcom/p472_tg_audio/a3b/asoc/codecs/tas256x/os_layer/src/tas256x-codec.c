@@ -108,9 +108,13 @@ static int tas256x_codec_write(struct snd_soc_component *codec,
 
 	switch (reg) {
 	case TAS256X_LEFT_SWITCH:
+		if (READ_ONCE(p_tas256x->p487_playback_authorized) && value != p_tas256x->devs[0]->spk_control)
+			return -EBUSY;
 		p_tas256x->devs[0]->spk_control = value;
 		break;
 	case TAS256X_RIGHT_SWITCH:
+		if (READ_ONCE(p_tas256x->p487_playback_authorized) && value != p_tas256x->devs[1]->spk_control)
+			return -EBUSY;
 		p_tas256x->devs[1]->spk_control = value;
 		break;
 	case RX_SCFG_LEFT:
@@ -122,6 +126,8 @@ static int tas256x_codec_write(struct snd_soc_component *codec,
 			channel_right);
 		break;
 	default:
+		if (reg == TAS256X_POWERCONTROL)
+			return -EPERM;
 		ret = p_tas256x->write(p_tas256x, channel_both,
 			reg, value);
 		break;
@@ -164,6 +170,31 @@ static int tas256x_codec_resume(struct snd_soc_component *codec)
 }
 #endif
 
+/* Caller holds codec_lock. Stop both physical channels, even if the
+ * HAL has already disabled one or both logical speaker switches. */
+static int p487_stop_all(struct tas256x_priv *tas)
+{
+	int i, rc = 0;
+
+	tas->p487_playback_authorized = false;
+	cancel_delayed_work(&tas->init_work);
+	tas->enable_irq(tas, false);
+	for (i = 0; i < tas->mn_channels; i++) {
+		int err = tas256x_set_power_shutdown(tas, i + 1);
+		if (!rc && err)
+			rc = err;
+		err = tas256x_iv_sense_enable_set(tas, 0, i + 1);
+		if (!rc && err)
+			rc = err;
+	}
+	if (rc)
+		gpio_direction_output(tas->devs[0]->mn_reset_gpio, 0);
+	else
+		tas->mb_power_up = false;
+	tas->mn_power_state = TAS256X_POWER_SHUTDOWN;
+	return rc;
+}
+
 static int tas256x_dac_event(struct snd_soc_dapm_widget *w,
 			struct snd_kcontrol *kcontrol, int event)
 {
@@ -176,17 +207,23 @@ static int tas256x_dac_event(struct snd_soc_dapm_widget *w,
 	case SND_SOC_DAPM_POST_PMU:
 		mutex_lock(&p_tas256x->codec_lock);
 		dev_info(plat_data->dev, "SND_SOC_DAPM_POST_PMU\n");
-		if (p_tas256x->mb_power_up == false)
-			tas256x_set_power_state(p_tas256x,
-				TAS256X_POWER_ACTIVE);
+		p_tas256x->p487_dapm_active = true;
+		if (p_tas256x->p487_playback_authorized && !p_tas256x->mb_power_up) {
+			int rc = tas256x_set_power_state(p_tas256x, TAS256X_POWER_ACTIVE);
+			if (rc) {
+				p_tas256x->p487_calib_failed = true;
+				p487_stop_all(p_tas256x);
+				mutex_unlock(&p_tas256x->codec_lock);
+				return rc;
+			}
+		}
 		mutex_unlock(&p_tas256x->codec_lock);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
 		mutex_lock(&p_tas256x->codec_lock);
 		dev_info(plat_data->dev, "SND_SOC_DAPM_PRE_PMD\n");
-		if (p_tas256x->mb_power_up == true)
-			tas256x_set_power_state(p_tas256x,
-				TAS256X_POWER_SHUTDOWN);
+		p_tas256x->p487_dapm_active = false;
+		p487_stop_all(p_tas256x);
 		p_tas256x->p487_calib_failed = false;
 		mutex_unlock(&p_tas256x->codec_lock);
 		break;
@@ -530,94 +567,78 @@ static int tas256x_set_dai_tdm_slot(struct snd_soc_dai *dai,
 
 static int tas256x_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 {
-	struct snd_soc_component *codec = dai->component;
-	struct tas256x_priv *p_tas256x = snd_soc_component_get_drvdata(codec);
-	struct linux_platform *plat_data =
-		(struct linux_platform *) p_tas256x->platform_data;
+	struct tas256x_priv *tas = snd_soc_component_get_drvdata(dai->component);
+	int i, rc = 0, shutdown_rc;
+	unsigned int ch = 0;
+	bool receiver = true, iv_started;
+	u32 re[MAX_CHANNELS] = {0}, temp[MAX_CHANNELS] = {0};
+	u32 left_ohm100, right_ohm100;
 
-	dev_info(plat_data->dev, "%s, stream %s mute %d\n", __func__,
-		(stream ==
-			SNDRV_PCM_STREAM_PLAYBACK) ? ("Playback") : ("Capture"),
-		mute);
-
-#if IS_ENABLED(CONFIG_TAS25XX_ALGO)
-	if (mute && (stream ==
-			SNDRV_PCM_STREAM_PLAYBACK)) {
-		/* Bypass Algo Get/Set During RCV Mode */
-		if (p_tas256x->algo_bypass == 0) {
-#if IS_ENABLED(CONFIG_TAS25XX_CALIB_VAL_BIG)
+	if (stream != SNDRV_PCM_STREAM_PLAYBACK)
+		return 0;
+	mutex_lock(&tas->codec_lock);
+	if (mute) {
+		if (!tas->algo_bypass && tas->p487_playback_authorized)
 			tas25xx_update_big_data();
-#endif /* CONFIG_TAS25XX_CALIB_VAL_BIG */
-#if IS_ENABLED(CONFIG_TISA_KBIN_INTF)
-			tas25xx_algo_set_inactive();
-#endif /* CONFIG_TISA_KBIN_INTF */
-			tas25xx_algo_enable_common_controls(0);
-		}
-	} else if (!mute && (stream ==
-			SNDRV_PCM_STREAM_PLAYBACK)) {
-		/* Bypass Algo Get/Set During RCV Mode */
-		if (p_tas256x->algo_bypass == 0) {
-			tas25xx_algo_enable_common_controls(1);
-#if IS_ENABLED(CONFIG_TAS25XX_CALIB_VAL_BIG) || IS_ENABLED(CONFIG_TISA_DEBUGFS_INTF)
+		tas25xx_algo_enable_common_controls(0);
+		rc = p487_stop_all(tas);
+		goto out;
+	}
 
-			{
-			/* Keep the TG order; check each real result. */
-			u32 re[MAX_CHANNELS] = {0}, temp[MAX_CHANNELS] = {0};
-			u32 left_ohm100, right_ohm100;
-			int rc, shutdown_rc = 0, i;
-			bool iv_started;
-			unsigned int ch = p_tas256x->devs[0]->spk_control;
-
-			if (p_tas256x->mn_channels == 2)
-				ch |= p_tas256x->devs[1]->spk_control << 1;
-
-			iv_started = a52_tas_iv_port_started();
-			pr_info("P487 TAS IV_PORT 0x1017 started=%d at_unmute\n", iv_started);
-			if (!iv_started)
-				pr_err("P487 TAS IV_PORT missing acknowledged START; TG log-only\n");
-			rc = tas25xx_send_channel_mapping();
-			if (!rc)
-				rc = tas25xx_send_algo_calibration(re, temp);
-			if (!rc && !tas25xx_set_iv_bit_fomat(
-				p_tas256x->curr_mn_iv_width,
-				p_tas256x->curr_mn_vbat, 1))
-				rc = -EIO;
-			left_ohm100 = p487_tas_re_hundredths(re[0]);
-			right_ohm100 = p487_tas_re_hundredths(re[1]);
-			pr_info("P487 TAS STREAM ch=%u algo=%s calib_valid=%u re_left=%u(%u.%02uohm) re_right=%u(%u.%02uohm) temp=%u/%u iv_port=0x1017 rc=%d\n",
-				ch, rc ? "param_failed" : "param_ack", !rc,
-				re[0], left_ohm100 / 100, left_ohm100 % 100,
-				re[1], right_ohm100 / 100, right_ohm100 % 100,
-				temp[0], temp[1], rc);
-			if (rc) {
-				tas25xx_algo_enable_common_controls(0);
-				/* 5.10 soc_pcm_prepare ignores digital_mute rc.
-				 * Shut each channel down explicitly; do not rely on
-				 * the ASoC caller unwinding DAPM.
-				 */
-				mutex_lock(&p_tas256x->codec_lock);
-				p_tas256x->p487_calib_failed = true;
-				cancel_delayed_work(&p_tas256x->init_work);
-				for (i = 0; i < p_tas256x->mn_channels; i++) {
-					int err = tas256x_set_power_shutdown(p_tas256x, i + 1);
-					if (err && !shutdown_rc)
-						shutdown_rc = err;
-				}
-				p_tas256x->mn_power_state = TAS256X_POWER_SHUTDOWN;
-				if (!shutdown_rc)
-					p_tas256x->mb_power_up = false;
-				mutex_unlock(&p_tas256x->codec_lock);
-				pr_err("P487 TAS CALIB_UNWIND shutdown_rc=%d rc=%d\n",
-					shutdown_rc, rc);
-				return rc < 0 ? rc : -EIO;
-			}
-			}
-#endif /* CONFIG_TAS25XX_CALIB_VAL_BIG || CONFIG_TISA_DEBUGFS_INTF*/
+	tas->p487_playback_authorized = false;
+	tas->p487_calib_failed = false;
+	for (i = 0; i < tas->mn_channels; i++) {
+		if (tas->devs[i]->spk_control) {
+			ch |= BIT(i);
+			receiver &= !!tas->devs[i]->receiver_enable;
 		}
 	}
-#endif /* CONFIG_TAS25XX_ALGO */
+	if (!ch) {
+		rc = -EINVAL;
+		goto fail;
+	}
+	/* A successful receiver sequence is required on every selected channel. */
+	tas->algo_bypass = receiver && tas->algo_bypass;
+	if (!tas->algo_bypass) {
+		iv_started = a52_tas_iv_port_started();
+		pr_info("P487 TAS IV_PORT 0x1017 started=%d at_unmute\n", iv_started);
+		if (!iv_started) {
+			rc = -EIO;
+			goto fail;
+		}
+		tas25xx_algo_enable_common_controls(1);
+		rc = tas25xx_send_channel_mapping();
+		if (!rc)
+			rc = tas25xx_send_algo_calibration(re, temp);
+		if (!rc && !tas25xx_set_iv_bit_fomat(tas->curr_mn_iv_width,
+						      tas->curr_mn_vbat, 1))
+			rc = -EIO;
+		left_ohm100 = p487_tas_re_hundredths(re[0]);
+		right_ohm100 = p487_tas_re_hundredths(re[1]);
+		pr_info("P487 TAS STREAM ch=%u algo=%s calib_valid=%u re_left=%u(%u.%02uohm) re_right=%u(%u.%02uohm) temp=%u/%u iv_port=0x1017 rc=%d\n",
+			ch, rc ? "param_failed" : "param_ack", !rc,
+			re[0], left_ohm100 / 100, left_ohm100 % 100,
+			re[1], right_ohm100 / 100, right_ohm100 % 100,
+			temp[0], temp[1], rc);
+		if (rc)
+			goto fail;
+	}
+	tas->p487_playback_authorized = true;
+	if (tas->p487_dapm_active) {
+		rc = tas256x_set_power_state(tas, TAS256X_POWER_ACTIVE);
+		if (rc)
+			goto fail;
+	}
+	goto out;
 
-	return 0;
+fail:
+	tas25xx_algo_enable_common_controls(0);
+	tas->p487_calib_failed = true;
+	shutdown_rc = p487_stop_all(tas);
+	pr_err("P487 TAS CALIB_UNWIND shutdown_rc=%d rc=%d\n", shutdown_rc, rc);
+out:
+	mutex_unlock(&tas->codec_lock);
+	return rc;
 }
 
 static struct snd_soc_dai_ops tas256x_dai_ops = {
@@ -1321,11 +1342,12 @@ static int tas256x_codec_probe(struct snd_soc_component *codec)
 					p_tas256x, codec, i+1);
 	}
 
-	/* Generic Probe */
+	/* Generic Probe: propagate real failure. */
+	if (ret)
+		return ret;
 	ret = tas256x_probe(p_tas256x);
-	dev_dbg(plat_data->dev, "%s\n", __func__);
-
-	return 0;
+	dev_info(plat_data->dev, "P487 TAS COMPONENT_PROBE rc=%d\n", ret);
+	return ret;
 }
 
 static void tas256x_codec_remove(struct snd_soc_component *codec)
@@ -1693,11 +1715,11 @@ int tas256x_register_codec(struct tas256x_priv *p_tas256x)
 	dev_info(plat_data->dev, "%s, enter\n", __func__);
 
 	if (p_tas256x->mn_channels == 2) {
-		n_result = devm_snd_soc_register_component(plat_data->dev,
+		n_result = snd_soc_register_component(plat_data->dev,
 			&soc_codec_driver_tas256x_stereo,
 			tas256x_dai_driver, ARRAY_SIZE(tas256x_dai_driver));
 	} else {
-		n_result = devm_snd_soc_register_component(plat_data->dev,
+		n_result = snd_soc_register_component(plat_data->dev,
 			&soc_codec_driver_tas256x_mono,
 			tas256x_dai_driver, ARRAY_SIZE(tas256x_dai_driver));
 	}

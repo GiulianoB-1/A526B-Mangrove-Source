@@ -308,6 +308,8 @@ int tas256x_set_power_up(struct tas256x_priv *p_tas256x,
 	enum channel chn)
 {
 	int n_result = 0;
+	if (!p_tas256x->p487_playback_authorized || p_tas256x->p487_calib_failed)
+		return -EPERM;
 
 	n_result = p_tas256x->update_bits(p_tas256x,
 		chn, TAS256X_POWERCONTROL,

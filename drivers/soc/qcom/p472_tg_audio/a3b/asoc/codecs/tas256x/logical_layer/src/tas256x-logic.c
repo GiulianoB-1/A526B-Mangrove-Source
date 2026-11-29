@@ -815,7 +815,7 @@ int tas256x_irq_work_func(struct tas256x_priv *p_tas256x)
 				nDevInt3Status, nDevInt4Status);
 	}
 
-	pr_info("%s: IRQ status : 0x%x, 0x%x, 0x%x, 0x%x mn_err_code %d\n",
+	pr_info_ratelimited("P487 TAS IRQ %s status : 0x%x, 0x%x, 0x%x, 0x%x mn_err_code %d\n",
 		__func__,
 		nDevInt1Status, nDevInt2Status,
 		nDevInt3Status, nDevInt4Status,
@@ -987,8 +987,10 @@ int tas256x_register_device(struct tas256x_priv  *p_tas256x)
 				tas2558_specific;
 			break;
 		}
-		n_result |= tas256x_set_misc_config(p_tas256x, 0,
+		n_result = tas256x_set_misc_config(p_tas256x, 0,
 				(i == 0) ? channel_left : channel_right);
+		if (n_result < 0)
+			goto err;
 	}
 err:
 	return n_result;
@@ -1048,7 +1050,8 @@ int tas256x_set_power_state(struct tas256x_priv *p_tas256x,
 
 	pr_info("%s: state %d\n", __func__, state);
 
-	if (p_tas256x->p487_calib_failed && state == TAS256X_POWER_ACTIVE)
+	if (state == TAS256X_POWER_ACTIVE &&
+	    (p_tas256x->p487_calib_failed || !p_tas256x->p487_playback_authorized))
 		return -EPERM;
 	if ((p_tas256x->mb_mute) && (state == TAS256X_POWER_ACTIVE))
 		state = TAS256X_POWER_MUTE;
@@ -1084,10 +1087,16 @@ int tas256x_set_power_state(struct tas256x_priv *p_tas256x,
 			p_tas256x->profile_cfg_id,
 			TAS256X_BIN_BLK_PRE_POWER_UP);
 #endif
+		if (n_result < 0)
+			return n_result;
 		n_result = tas256x_set_power_up(p_tas256x, chn);
+		if (n_result < 0)
+			return n_result;
 
 		pr_info("%s: set ICN to -80dB\n", __func__);
 		n_result = tas256x_icn_data(p_tas256x, chn);
+		if (n_result < 0)
+			return n_result;
 #if IS_ENABLED(CONFIG_TAS256X_REGBIN_PARSER)
 		/*set p_tas256x->profile_cfg_id by tinymix*/
 		tas256x_select_cfg_blk(p_tas256x,
