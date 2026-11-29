@@ -557,9 +557,11 @@ static int bam_alloc_chan(struct dma_chan *chan)
 		return -ENOMEM;
 	}
 
-	if (bdev->active_channels++ == 0 && bdev->powered_remotely &&
+	/* Consumer must hold remote power until the last channel is freed. */
+	if (!bdev->active_channels && bdev->powered_remotely &&
 	    !bdev->controlled_remotely)
 		bam_reset(bdev);
+	WRITE_ONCE(bdev->active_channels, bdev->active_channels + 1);
 
 	return 0;
 }
@@ -614,10 +616,15 @@ static void bam_free_chan(struct dma_chan *chan)
 	/* disable irq */
 	writel_relaxed(0, bam_addr(bdev, bchan->id, BAM_P_IRQ_EN));
 
-	if (--bdev->active_channels == 0 && bdev->powered_remotely &&
-	    !bdev->controlled_remotely) {
-		val = readl_relaxed(bam_addr(bdev, 0, BAM_CTRL));
-		writel_relaxed(val | BAM_SW_RST, bam_addr(bdev, 0, BAM_CTRL));
+	WRITE_ONCE(bdev->active_channels, bdev->active_channels - 1);
+	if (!bdev->active_channels && bdev->powered_remotely) {
+		/* Drain handlers/tasklet before the consumer drops its vote. */
+		synchronize_irq(bdev->irq);
+		tasklet_kill(&bdev->task);
+		if (!bdev->controlled_remotely) {
+			val = readl_relaxed(bam_addr(bdev, 0, BAM_CTRL));
+			writel_relaxed(val | BAM_SW_RST, bam_addr(bdev, 0, BAM_CTRL));
+		}
 	}
 
 err:
@@ -924,6 +931,10 @@ static irqreturn_t bam_dma_irq(int irq, void *data)
 	struct bam_device *bdev = data;
 	u32 clr_mask = 0, srcs = 0;
 	int ret;
+
+	/* A remote-powered controller may be inaccessible while idle. */
+	if (bdev->powered_remotely && !READ_ONCE(bdev->active_channels))
+		return IRQ_NONE;
 
 	srcs |= process_channel_irqs(bdev);
 
@@ -1452,13 +1463,16 @@ static int bam_dma_remove(struct platform_device *pdev)
 	of_dma_controller_free(pdev->dev.of_node);
 	dma_async_device_unregister(&bdev->common);
 
-	/* mask all interrupts for this execution environment */
-	writel_relaxed(0, bam_addr(bdev, 0,  BAM_IRQ_SRCS_MSK_EE));
+	/* Remote ownership/power may outlive this Linux driver. */
+	if (!bdev->controlled_remotely && !bdev->powered_remotely)
+		writel_relaxed(0, bam_addr(bdev, 0,  BAM_IRQ_SRCS_MSK_EE));
 
 	devm_free_irq(bdev->dev, bdev->irq, bdev);
 
 	for (i = 0; i < bdev->num_channels; i++) {
-		bam_dma_terminate_all(&bdev->channels[i].vc.chan);
+		if ((!bdev->powered_remotely && !bdev->controlled_remotely) ||
+		    bdev->channels[i].fifo_virt)
+			bam_dma_terminate_all(&bdev->channels[i].vc.chan);
 		tasklet_kill(&bdev->channels[i].vc.task);
 
 		if (!bdev->channels[i].fifo_virt)
