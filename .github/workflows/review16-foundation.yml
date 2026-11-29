@@ -24,7 +24,7 @@ jobs:
   compile:
     if: github.ref_name == 'review/p489-stor1-sdcardfs' || github.ref_name == 'review/p490-bta1-slimbus-a2dp'
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v4
         with:
@@ -113,3 +113,39 @@ jobs:
           test ! -e out/arch/arm64/boot/Image
           test ! -e out_probe/arch/arm64/boot/Image
           echo 'Object compile PASS only; not a kernel build or flash candidate.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Full vmlinux link (T1 diagnostic configuration only, NO FLASH)
+        if: github.ref_name == 'review/p490-bta1-slimbus-a2dp'
+        env:
+          LOCALVERSION: ''
+        run: |
+          set -Eeuo pipefail
+          # A full link, unlike individual object builds, checks unresolved
+          # symbols and cross-subsystem Kbuild integration. No Image target.
+          make O="$PWD/out_probe" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 -j"$(nproc)" vmlinux
+          test -s out_probe/vmlinux
+          test -s out_probe/System.map
+          test ! -e out_probe/arch/arm64/boot/Image
+          cmp ci/build.config out/.config
+          git diff --exit-code HEAD -- ci/build.config ci/build-manifest.json
+          mkdir -p link-evidence
+          cp out_probe/.config link-evidence/probe.config
+          cp out_probe/System.map link-evidence/System.map
+          scripts/diffconfig ci/build.config out_probe/.config > link-evidence/config.diff
+          # Inspect linked binary markers, not merely source text.
+          strings -a out_probe/vmlinux > "$RUNNER_TEMP/p490-vmlinux-strings"
+          for marker in 'P490 NGD_ADAPTER rc=' 'P490 NGD_QMI power=on rc=' 'P490 NGD_HWVER=' 'P490 BAM_HW rev=' 'P490 NGD_DMA sid=0x1026 cb=' 'P490 SLIM_ENUM ea=' 'P490 BTFM_HW_REV msb=' 'P490 BTFM_CODEC_REGISTER rc=' 'P490 NGD_REMOTE_LOST retain_dma=1' 'P479 H4 CABLE type='; do
+            grep -F "$marker" "$RUNNER_TEMP/p490-vmlinux-strings" >> link-evidence/linked-markers.txt
+          done
+          grep -E 'a52_ngd|a52_btfm|qcom_bam_a52|slim_a52_transfer|qcom_slim_ngd' out_probe/System.map > link-evidence/linked-symbols.txt
+          sha256sum out_probe/vmlinux out_probe/System.map out_probe/.config > link-evidence/build-sha256.txt
+          printf 'commit=%s\nflash_authorized=false\nlinked_vmlinux_only=true\nproduction_config_changed=false\n' "$GITHUB_SHA" > link-evidence/provenance.txt
+          echo 'T1 diagnostic vmlinux link PASS. No boot image or executable artifact uploaded.' >> "$GITHUB_STEP_SUMMARY"
+          cat link-evidence/build-sha256.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload link review evidence only
+        if: github.ref_name == 'review/p490-bta1-slimbus-a2dp'
+        uses: actions/upload-artifact@v4
+        with:
+          name: P490-T1-LINK-EVIDENCE-NO-FLASH-${{ github.sha }}
+          path: link-evidence/
+          if-no-files-found: error
+          retention-days: 90
