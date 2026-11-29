@@ -1453,7 +1453,7 @@ EXPORT_SYMBOL(begin_new_exec);
 void would_dump(struct linux_binprm *bprm, struct file *file)
 {
 	struct inode *inode = file_inode(file);
-	if (inode_permission(inode, MAY_READ) < 0) {
+	if (inode_permission2(file->f_path.mnt, inode, MAY_READ) < 0) {
 		struct user_namespace *old, *user_ns;
 		bprm->interp_flags |= BINPRM_FLAGS_ENFORCE_NONDUMP;
 
@@ -1652,7 +1652,7 @@ static void bprm_fill_uid(struct linux_binprm *bprm, struct file *file)
 	mode = inode->i_mode;
 	uid = inode->i_uid;
 	gid = inode->i_gid;
-	err = inode_permission(inode, MAY_EXEC);
+	err = inode_permission2(file->f_path.mnt, inode, MAY_EXEC);
 	inode_unlock(inode);
 
 	/* Did the exec bit vanish out from under us? Give up. */
