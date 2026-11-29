@@ -2691,9 +2691,16 @@ static int do_remount(struct path *path, int ms_flags, int sb_flags,
 		if (ns_capable(sb->s_user_ns, CAP_SYS_ADMIN)) {
 			err = reconfigure_super(fc);
 			if (!err) {
-				if (mnt->mnt.data && sb->s_op->update_mnt_data)
+				if (mnt->mnt.data && sb->s_op->update_mnt_data) {
 					sb->s_op->update_mnt_data(mnt->mnt.data, fc);
-				set_mount_attributes(mnt, mnt_flags);
+					set_mount_attributes(mnt, mnt_flags);
+					namespace_lock();
+					lock_mount_hash();
+					propagate_remount(mnt);
+					unlock_mount_hash();
+					namespace_unlock();
+				} else
+					set_mount_attributes(mnt, mnt_flags);
 			}
 		}
 		up_write(&sb->s_umount);
