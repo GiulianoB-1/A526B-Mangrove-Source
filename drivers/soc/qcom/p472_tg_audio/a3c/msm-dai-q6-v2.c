@@ -6680,10 +6680,13 @@ static int msm_dai_q6_mi2s_prepare(struct snd_pcm_substream *substream,
 		 */
 		rc = afe_port_start(port_id, &dai_data->port_config,
 				    dai_data->rate);
-		if (rc < 0)
-			dev_err(dai->dev, "fail to open AFE port 0x%x\n",
-				dai->id);
-		else
+		if (rc < 0) {
+			int stop_rc = afe_close(port_id);
+			clear_bit(STATUS_PORT_STARTED, dai_data->status_mask);
+			clear_bit(STATUS_PORT_STARTED, dai_data->hwfree_status);
+			dev_err(dai->dev, "P487 MI2S_START_FAIL port=0x%x rc=%d stop_rc=%d\n", port_id, rc, stop_rc);
+			return rc;
+		} else
 			set_bit(STATUS_PORT_STARTED,
 				dai_data->status_mask);
 	}

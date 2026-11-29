@@ -1210,12 +1210,11 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 				pr_err("%s: cmd = 0x%x returned error = 0x%x\n",
 					__func__, payload[0], payload[1]);
 			}
-			if (!payload[1] &&
-			    data->token == q6audio_get_port_index(AFE_PORT_ID_QUINARY_MI2S_TX)) {
-				if (payload[0] == AFE_PORT_CMD_DEVICE_START)
-					atomic_set(&p487_iv_started, 1);
-				else if (payload[0] == AFE_PORT_CMD_DEVICE_STOP)
-					atomic_set(&p487_iv_started, 0);
+			if (data->token == q6audio_get_port_index(AFE_PORT_ID_QUINARY_MI2S_TX) &&
+			    (payload[0] == AFE_PORT_CMD_DEVICE_START || payload[0] == AFE_PORT_CMD_DEVICE_STOP)) {
+				atomic_set(&p487_iv_started, !payload[1] && payload[0] == AFE_PORT_CMD_DEVICE_START);
+				pr_info_ratelimited("P487 TAS IV_PORT 0x1017 %s ack rc=%u\n",
+					payload[0] == AFE_PORT_CMD_DEVICE_START ? "START" : "STOP", payload[1]);
 			}
 			switch (payload[0]) {
 			case AFE_PORT_CMD_SET_PARAM_V2:
@@ -7665,7 +7664,7 @@ int afe_tas_smartamp_get_calib_data(uint32_t module_id, uint32_t param_id,
 	} else if (module_id == this_afe.tas_module_tx) {
 		port = port_id + 1;
 	} else {
-		pr_err("[TI-SmartPA:%s] invalid module id %d\n", module_id);
+		pr_err("[TI-SmartPA:%s] invalid module id %d\n", __func__, module_id);
 		goto fail_cmd;
 	}
 	memset(&param_hdr, 0, sizeof(param_hdr));
@@ -7711,7 +7710,7 @@ int afe_tas_smartamp_set_calib_data(uint32_t module_id, uint32_t param_id,
 	} else if (module_id == this_afe.tas_module_tx) {
 		port = port_id + 1;
 	} else {
-		pr_err("[TI-SmartPA:%s] invalid module id %d\n", module_id);
+		pr_err("[TI-SmartPA:%s] invalid module id %d\n", __func__, module_id);
 		return ret;
 	}
 	packed_param_size = sizeof(param_hdr) + length;

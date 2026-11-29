@@ -1217,7 +1217,7 @@ static struct snd_soc_pcm_runtime *dpcm_get_be(struct snd_soc_card *card,
 
 	for_each_card_rtds(card, be) {
 
-		if (!be->dai_link->no_pcm)
+		if (!be->dai_link->no_pcm || !snd_soc_dpcm_get_substream(be, stream))
 			continue;
 
 		for_each_rtd_dais(be, i, dai) {
@@ -1389,6 +1389,8 @@ static int dpcm_add_paths(struct snd_soc_pcm_runtime *fe, int stream,
 		} else if (err == 0) /* already connected */
 			continue;
 
+		if (strstr(be->dai_link->name, "QUIN_MI2S"))
+			dev_info_ratelimited(fe->dev, "P487 DPCM_BE fe=%s stream=%s be=%s\n", fe->dai_link->name, stream ? "capture" : "playback", be->dai_link->name);
 		/* new */
 		be->dpcm[stream].runtime_update = SND_SOC_DPCM_UPDATE_BE;
 		new++;
