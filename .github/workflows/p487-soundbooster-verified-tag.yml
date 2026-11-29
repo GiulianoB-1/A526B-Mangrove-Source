@@ -1,0 +1,27 @@
+name: Pin verified P487 SoundBooster source tag
+on:
+  push:
+    branches: [main]
+    paths: ['ci/p487-soundbooster-verified-trigger.txt']
+permissions:
+  contents: write
+jobs:
+  tag:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create immutable hardware-tested tag
+        run: |
+          set -Eeuo pipefail
+          target=886394793d68b20b6819db361b27fbc7df280585
+          tag=verified/p487-soundbooster
+          git merge-base --is-ancestor "$target" HEAD
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-list -n 1 "$tag")" = "$target"
+          else
+            git tag "$tag" "$target"
+            git push origin "refs/tags/$tag"
+          fi
+          test "$(git ls-remote origin "refs/tags/$tag" | cut -f1)" = "$target"
