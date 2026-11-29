@@ -1,13 +1,13 @@
 {
   "ancestry_strict_only": true,
   "flash_authorized": false,
-  "kernel_config_sha256": "b289a4bc1eade3d61e125e4d659f2bdbf8e2df0f2dce25f242781ca81f86e887",
+  "kernel_config_sha256": "d7abb7e19a44fae577b2e9a5f2665cb6799356a00ee218ad2999931b35f769da",
   "missing_required": [],
   "p480_source_materialized": true,
   "parent_baseline_commit": "55babd9c651375580b3c5c10d7f37ac6213e005c",
   "phase446wx_ancestry_manifest_sha256": "ff3bae1093dcf5fca3f2c2fa516000de69f677f9fc673dd38b9da378ffd085d4",
   "schema": "mangrove-p479-source-ancestry-v1",
   "source_fingerprint_sha256": "7f9fdb476216c4f320c4f3c745bed8ea3665cf5767f23dbd9d521cc1d49d975e",
-  "stage": "P480-A3c-native-candidate",
+  "stage": "P491-PERF1-P1a-P2-review",
   "strict": true
 }
