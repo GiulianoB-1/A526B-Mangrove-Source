@@ -268,6 +268,11 @@ struct sdhci_msm_variant_info {
 };
 
 struct sdhci_msm_host {
+	bool a52_sd1;
+	int sd1_power_error;
+	bool sd1_irq_owned;
+	struct pinctrl *sd1_pins;
+	struct pinctrl_state *sd1_active, *sd1_sleep;
 	struct platform_device *pdev;
 	void __iomem *core_mem;	/* MSM SDCC mapped address */
 	void __iomem *ice_mem;	/* MSM ICE mapped address (if available) */
@@ -372,12 +377,20 @@ static void msm_set_clock_rate_for_bus_mode(struct sdhci_host *host,
 	int rc;
 
 	clock = msm_get_clock_rate_for_bus_mode(host, clock);
+	if (msm_host->a52_sd1)
+		clock = min(clock, 50000000U);
 	rc = dev_pm_opp_set_rate(mmc_dev(host->mmc), clock);
 	if (rc) {
+		if (msm_host->a52_sd1)
+			WRITE_ONCE(msm_host->sd1_power_error, rc);
 		pr_err("%s: Failed to set clock at rate %u at timing %d\n",
 		       mmc_hostname(host->mmc), clock,
 		       curr_ios.timing);
 		return;
+	}
+	if (msm_host->a52_sd1 && clk_get_rate(core_clk) > 50000000) {
+		WRITE_ONCE(msm_host->sd1_power_error, -ERANGE);
+		dev_err(mmc_dev(host->mmc), "A52 SDHC clock exceeds 50MHz\n");
 	}
 	msm_host->clk_rate = clock;
 	pr_debug("%s: Setting clock at rate %lu at timing %d\n",
@@ -1404,6 +1417,10 @@ static int sdhci_msm_set_pincfg(struct sdhci_msm_host *msm_host, bool level)
 	struct platform_device *pdev = msm_host->pdev;
 	int ret;
 
+	if (msm_host->a52_sd1)
+		return pinctrl_select_state(msm_host->sd1_pins,
+			level ? msm_host->sd1_active : msm_host->sd1_sleep);
+
 	if (level)
 		ret = pinctrl_pm_select_default_state(&pdev->dev);
 	else
@@ -1446,9 +1463,51 @@ static void msm_config_vqmmc_regulator(struct mmc_host *mmc, bool hpm)
 	regulator_set_load(mmc->supply.vqmmc, load);
 }
 
+/* Exact TG rail votes for the SD-only variant. Track each owned enable. */
+static int a52_sd1_rail(struct regulator *reg, bool *enabled, bool on,
+		       int uv, int ua)
+{
+	int rc;
+
+	if (IS_ERR_OR_NULL(reg))
+		return -ENODEV;
+	if (!on) {
+		if (*enabled) {
+			rc = regulator_disable(reg);
+			if (rc)
+				return rc;
+			*enabled = false;
+		}
+		return regulator_set_load(reg, 0);
+	}
+	if (*enabled)
+		return 0;
+	rc = regulator_set_voltage(reg, uv, uv);
+	if (rc)
+		return rc;
+	rc = regulator_set_load(reg, ua);
+	if (rc) {
+		regulator_set_load(reg, 0);
+		return rc;
+	}
+	rc = regulator_enable(reg);
+	if (rc) {
+		regulator_set_load(reg, 0);
+		return rc;
+	}
+	*enabled = true;
+	return 0;
+}
+
 static int sdhci_msm_set_vmmc(struct sdhci_msm_host *msm_host,
 			      struct mmc_host *mmc, bool hpm)
 {
+	if (msm_host->a52_sd1) {
+		if (hpm && BIT(mmc->ios.vdd) != MMC_VDD_29_30)
+			return -EINVAL;
+		return a52_sd1_rail(mmc->supply.vmmc, &mmc->regulator_enabled,
+				   hpm, 2960000, 800000);
+	}
 	if (IS_ERR(mmc->supply.vmmc))
 		return 0;
 
@@ -1516,6 +1575,9 @@ static int sdhci_msm_set_vqmmc(struct sdhci_msm_host *msm_host,
 	int ret;
 	bool always_on;
 
+	if (msm_host->a52_sd1)
+		return a52_sd1_rail(mmc->supply.vqmmc, &msm_host->vqmmc_enabled,
+				   level, 2950000, 22000);
 	if (IS_ERR(mmc->supply.vqmmc) ||
 			(mmc->ios.power_mode == MMC_POWER_UNDEFINED))
 		return 0;
@@ -1616,12 +1678,19 @@ static void sdhci_msm_check_power_status(struct sdhci_host *host, u32 req_type)
 	 */
 	if (!done) {
 		if (!wait_event_timeout(msm_host->pwr_irq_wait,
-				msm_host->pwr_irq_flag,
-				msecs_to_jiffies(MSM_PWR_IRQ_TIMEOUT_MS)))
+				READ_ONCE(msm_host->pwr_irq_flag),
+				msecs_to_jiffies(MSM_PWR_IRQ_TIMEOUT_MS))) {
 			dev_warn(&msm_host->pdev->dev,
 				 "%s: pwr_irq for req: (%d) timed out\n",
 				 mmc_hostname(host->mmc), req_type);
+			if (msm_host->a52_sd1)
+				WRITE_ONCE(msm_host->sd1_power_error, -ETIMEDOUT);
+		}
 	}
+
+	if (msm_host->a52_sd1 && !done && !READ_ONCE(msm_host->sd1_power_error) &&
+	    !(req_type & (msm_host->curr_pwr_state | msm_host->curr_io_level)))
+		WRITE_ONCE(msm_host->sd1_power_error, -EIO);
 
 	if ((req_type & REQ_BUS_ON) && mmc->card && !mmc->ops->get_cd(mmc)) {
 		sdhci_writeb(host, 0, SDHCI_POWER_CONTROL);
@@ -1652,7 +1721,7 @@ static void sdhci_msm_handle_pwr_irq(struct sdhci_host *host, int irq)
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
 	struct mmc_host *mmc = host->mmc;
 	u32 irq_status, irq_ack = 0;
-	int retry = 10, ret;
+	int retry = 10, ret = 0;
 	u32 pwr_state = 0, io_level = 0;
 	u32 config;
 	const struct sdhci_msm_offset *msm_offset = msm_host->offset;
@@ -1674,6 +1743,11 @@ static void sdhci_msm_handle_pwr_irq(struct sdhci_host *host, int irq)
 	while (irq_status & msm_host_readl(msm_host, host,
 				msm_offset->core_pwrctl_status)) {
 		if (retry == 0) {
+			if (msm_host->a52_sd1) {
+				WRITE_ONCE(msm_host->sd1_power_error, -ETIMEDOUT);
+				msm_host_writel(msm_host, 0, host, msm_offset->core_pwrctl_mask);
+				return;
+			}
 			pr_err("%s: Timedout clearing (0x%x) pwrctl status register\n",
 					mmc_hostname(host->mmc), irq_status);
 			sdhci_msm_dump_pwr_ctrl_regs(host);
@@ -1690,6 +1764,8 @@ static void sdhci_msm_handle_pwr_irq(struct sdhci_host *host, int irq)
 	    !mmc->ops->get_cd(mmc)) {
 		msm_host_writel(msm_host, CORE_PWRCTL_BUS_FAIL, host,
 				msm_offset->core_pwrctl_ctl);
+		if (msm_host->a52_sd1)
+			WRITE_ONCE(msm_host->sd1_power_error, -ENOMEDIUM);
 		return;
 	}
 
@@ -1703,7 +1779,14 @@ static void sdhci_msm_handle_pwr_irq(struct sdhci_host *host, int irq)
 		io_level = REQ_IO_LOW;
 	}
 
-	if (pwr_state) {
+	if (pwr_state && msm_host->a52_sd1 && (pwr_state & REQ_BUS_OFF)) {
+		int pin = sdhci_msm_set_pincfg(msm_host, false);
+		int io = sdhci_msm_set_vqmmc(msm_host, mmc, false);
+		int vdd = sdhci_msm_set_vmmc(msm_host, mmc, false);
+
+		ret = pin ? pin : io ? io : vdd;
+		irq_ack |= ret ? CORE_PWRCTL_BUS_FAIL : CORE_PWRCTL_BUS_SUCCESS;
+	} else if (pwr_state) {
 		ret = sdhci_msm_set_vmmc(msm_host, mmc,
 					 pwr_state & REQ_BUS_ON);
 		if (!ret)
@@ -1725,10 +1808,10 @@ static void sdhci_msm_handle_pwr_irq(struct sdhci_host *host, int irq)
 	if (irq_status & CORE_PWRCTL_IO_HIGH)
 		io_level = REQ_IO_HIGH;
 
-	if (io_level)
+	if (io_level && !msm_host->a52_sd1)
 		irq_ack |= CORE_PWRCTL_IO_SUCCESS;
 
-	if (io_level && !IS_ERR(mmc->supply.vqmmc) && !pwr_state) {
+	if (io_level && !IS_ERR(mmc->supply.vqmmc) && !pwr_state && !msm_host->a52_sd1) {
 		ret = mmc_regulator_set_vqmmc(mmc, &mmc->ios);
 		if (ret < 0) {
 			dev_err(mmc_dev(mmc), "%s: IO_level setting failed(%d). signal_voltage: %d, vdd: %d irq_status: 0x%08x\n",
@@ -1736,6 +1819,30 @@ static void sdhci_msm_handle_pwr_irq(struct sdhci_host *host, int irq)
 					mmc->ios.signal_voltage, mmc->ios.vdd,
 					irq_status);
 			irq_ack |= CORE_PWRCTL_IO_FAIL;
+		}
+	}
+
+	if (msm_host->a52_sd1) {
+		if (pwr_state && ret && (pwr_state & REQ_BUS_ON)) {
+			int off_pin = sdhci_msm_set_pincfg(msm_host, false);
+			int off_io = sdhci_msm_set_vqmmc(msm_host, mmc, false);
+			int off_vmmc = sdhci_msm_set_vmmc(msm_host, mmc, false);
+			dev_err(mmc_dev(mmc), "A52 SDHC power rollback pin=%d io=%d vmmc=%d\n",
+				off_pin, off_io, off_vmmc);
+		}
+		if (io_level && !pwr_state &&
+		    ((io_level & REQ_IO_LOW) || !msm_host->vqmmc_enabled))
+			ret = -EINVAL;
+		if (io_level)
+			irq_ack |= ret ? CORE_PWRCTL_IO_FAIL : CORE_PWRCTL_IO_SUCCESS;
+		if (pwr_state)
+			dev_info(mmc_dev(mmc), "A52 SDHC power %s rc=%d vmmc=%d vqmmc=%d\n",
+				pwr_state & REQ_BUS_ON ? "on" : "off", ret,
+				regulator_get_voltage(mmc->supply.vmmc),
+				regulator_get_voltage(mmc->supply.vqmmc));
+		if (ret) {
+			WRITE_ONCE(msm_host->sd1_power_error, ret);
+			pwr_state = io_level = 0;
 		}
 	}
 
@@ -1797,7 +1904,7 @@ static irqreturn_t sdhci_msm_pwr_irq(int irq, void *data)
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
 
 	sdhci_msm_handle_pwr_irq(host, irq);
-	msm_host->pwr_irq_flag = 1;
+	WRITE_ONCE(msm_host->pwr_irq_flag, 1);
 	sdhci_msm_complete_pwr_irq_wait(msm_host);
 
 
@@ -1810,6 +1917,8 @@ static unsigned int sdhci_msm_get_max_clock(struct sdhci_host *host)
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
 	struct clk *core_clk = msm_host->bulk_clks[0].clk;
 
+	if (msm_host->a52_sd1)
+		return 50000000;
 	return clk_round_rate(core_clk, ULONG_MAX);
 }
 
@@ -2305,7 +2414,7 @@ static int __sdhci_msm_check_write(struct sdhci_host *host, u16 val, int reg)
 	}
 
 	if (req_type) {
-		msm_host->pwr_irq_flag = 0;
+		WRITE_ONCE(msm_host->pwr_irq_flag, 0);
 		/*
 		 * Since this register write may trigger a power irq, ensure
 		 * all previous register writes are complete by this point.
@@ -2348,7 +2457,9 @@ static void sdhci_msm_set_regulator_caps(struct sdhci_msm_host *msm_host)
 	struct sdhci_host *host = mmc_priv(mmc);
 	const struct sdhci_msm_offset *msm_offset = msm_host->offset;
 
-	if (!IS_ERR(mmc->supply.vqmmc)) {
+	if (msm_host->a52_sd1) {
+		caps = CORE_3_0V_SUPPORT;
+	} else if (!IS_ERR(mmc->supply.vqmmc)) {
 		if (regulator_is_supported_voltage(supply, 1700000, 1950000))
 			caps |= CORE_1_8V_SUPPORT;
 		if (regulator_is_supported_voltage(supply, 2700000, 3600000))
@@ -2393,11 +2504,27 @@ static int sdhci_msm_register_vreg(struct sdhci_msm_host *msm_host)
 {
 	int ret;
 
-	ret = mmc_regulator_get_supply(msm_host->mmc);
-	if (ret)
-		return ret;
+	if (msm_host->a52_sd1) {
+		struct mmc_host *mmc = msm_host->mmc;
+		struct device *dev = &msm_host->pdev->dev;
 
+		/* R02 downstream names; mandatory physical supplies. */
+		mmc->supply.vmmc = devm_regulator_get_optional(dev, "vdd");
+		if (IS_ERR(mmc->supply.vmmc))
+			return PTR_ERR(mmc->supply.vmmc);
+		mmc->supply.vqmmc = devm_regulator_get_optional(dev, "vdd-io");
+		if (IS_ERR(mmc->supply.vqmmc))
+			return PTR_ERR(mmc->supply.vqmmc);
+		/* VRM has no list_voltage; exact constraints are enforced by set_voltage on BUS_ON. */
+		mmc->ocr_avail = MMC_VDD_29_30;
+	} else {
+		ret = mmc_regulator_get_supply(msm_host->mmc);
+		if (ret)
+			return ret;
+	}
 	sdhci_msm_set_regulator_caps(msm_host);
+	if (msm_host->a52_sd1)
+		msm_host->caps_0 &= ~CORE_1_8V_SUPPORT;
 
 	return 0;
 }
@@ -2406,7 +2533,16 @@ static int sdhci_msm_start_signal_voltage_switch(struct mmc_host *mmc,
 				      struct mmc_ios *ios)
 {
 	struct sdhci_host *host = mmc_priv(mmc);
+	struct sdhci_msm_host *msm = sdhci_pltfm_priv(sdhci_priv(host));
 	u16 ctrl, status;
+
+	if (msm->a52_sd1) {
+		int rc = READ_ONCE(msm->sd1_power_error);
+		if (rc)
+			return rc;
+		if (ios->signal_voltage != MMC_SIGNAL_VOLTAGE_330)
+			return -EINVAL;
+	}
 
 	/*
 	 * Signal Voltage Switching is only applicable for Host Controllers
@@ -2438,6 +2574,8 @@ static int sdhci_msm_start_signal_voltage_switch(struct mmc_host *mmc,
 	}
 
 	sdhci_writew(host, ctrl, SDHCI_HOST_CONTROL2);
+	if (msm->a52_sd1 && READ_ONCE(msm->sd1_power_error))
+		return READ_ONCE(msm->sd1_power_error);
 
 	/* Wait for 5ms */
 	usleep_range(5000, 5500);
@@ -2611,6 +2749,66 @@ static int sdhci_msm_gcc_reset(struct device *dev, struct sdhci_host *host)
 	return ret;
 }
 
+/* The upstream set_ios/write callbacks are void: latch rail/clock failure
+ * and fail all subsequent requests instead of reporting usable media. */
+static void a52_sd1_power_cleanup(struct sdhci_host *host, bool mmio_live)
+{
+	struct sdhci_msm_host *msm = sdhci_pltfm_priv(sdhci_priv(host));
+	struct mmc_host *mmc = host->mmc;
+	int pin, io = 0, vdd = 0;
+
+	if (!msm->a52_sd1)
+		return;
+	if (mmio_live)
+		msm_host_writel(msm, 0, host, msm->offset->core_pwrctl_mask);
+	if (msm->sd1_irq_owned) {
+		devm_free_irq(&msm->pdev->dev, msm->pwr_irq, host);
+		msm->sd1_irq_owned = false;
+	}
+	pin = sdhci_msm_set_pincfg(msm, false);
+	if (!IS_ERR_OR_NULL(mmc->supply.vqmmc))
+		io = sdhci_msm_set_vqmmc(msm, mmc, false);
+	if (!IS_ERR_OR_NULL(mmc->supply.vmmc))
+		vdd = sdhci_msm_set_vmmc(msm, mmc, false);
+	dev_info(&msm->pdev->dev, "A52 SDHC cleanup pin=%d io=%d vdd=%d\n", pin, io, vdd);
+}
+
+static int a52_sd1_request_error(struct mmc_host *mmc, struct mmc_request *mrq)
+{
+	struct sdhci_host *host = mmc_priv(mmc);
+	struct sdhci_msm_host *msm = sdhci_pltfm_priv(sdhci_priv(host));
+	int rc = READ_ONCE(msm->sd1_power_error);
+
+	if (mrq->data && (mrq->data->flags & MMC_DATA_WRITE))
+		return -EROFS;
+	if (rc)
+		return rc;
+	if (!mmc->regulator_enabled || !msm->vqmmc_enabled)
+		return -EIO;
+	return 0;
+}
+
+static void a52_sd1_request(struct mmc_host *mmc, struct mmc_request *mrq)
+{
+	int rc = a52_sd1_request_error(mmc, mrq);
+
+	if (rc) {
+		mrq->cmd->error = rc;
+		mmc_request_done(mmc, mrq);
+		return;
+	}
+	sdhci_request(mmc, mrq);
+}
+
+static int a52_sd1_request_atomic(struct mmc_host *mmc, struct mmc_request *mrq)
+{
+	int rc = a52_sd1_request_error(mmc, mrq);
+
+	if (rc)
+		return -EBUSY; /* retry via normal request path, which reports the error */
+	return sdhci_request_atomic(mmc, mrq);
+}
+
 static int sdhci_msm_probe(struct platform_device *pdev)
 {
 	struct sdhci_host *host;
@@ -2624,6 +2822,23 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	const struct sdhci_msm_offset *msm_offset;
 	const struct sdhci_msm_variant_info *var_info;
 	struct device_node *node = pdev->dev.of_node;
+	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	bool lagoon = of_machine_is_compatible("qcom,lagoon");
+	bool a52_sd1 = lagoon && res && res->start == 0x8804000;
+
+	/* Reject before mapping registers, clocks, or any ICE path. */
+	if (lagoon && res && res->start == 0x7c4000) {
+		dev_info(&pdev->dev, "A52 SDHC refuse sdhc1 (eMMC slot unused on UFS)\n");
+		return -ENODEV;
+	}
+	if (lagoon && !a52_sd1)
+		return -ENODEV;
+	if (a52_sd1 && !of_device_is_compatible(node, "qcom,sdhci-msm-v5"))
+		return -ENODEV;
+	if (a52_sd1 && (of_property_read_bool(node, "supports-cqe") ||
+	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "cqhci_ice") ||
+	    of_property_match_string(node, "clock-names", "ice_core_clk") >= 0))
+		return -EINVAL;
 
 	host = sdhci_pltfm_init(pdev, &sdhci_msm_pdata, sizeof(*msm_host));
 	if (IS_ERR(host))
@@ -2634,10 +2849,43 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	msm_host = sdhci_pltfm_priv(pltfm_host);
 	msm_host->mmc = host->mmc;
 	msm_host->pdev = pdev;
+	msm_host->a52_sd1 = a52_sd1;
+	host->mmc->a52_sd1_ro = a52_sd1;
+	if (a52_sd1)
+		host->quirks2 |= SDHCI_QUIRK2_NO_1_8_V;
 
 	ret = mmc_of_parse(host->mmc);
 	if (ret)
 		goto pltfm_free;
+	if (a52_sd1) {
+		u32 width;
+
+		if (of_property_read_u32(node, "qcom,bus-width", &width) ||
+		    width != 4 || !of_find_property(node, "cd-gpios", NULL)) {
+			ret = -EINVAL;
+			goto pltfm_free;
+		}
+		host->mmc->caps |= MMC_CAP_4_BIT_DATA;
+		host->mmc->caps &= ~MMC_CAP_8_BIT_DATA;
+		host->mmc->caps2 |= MMC_CAP2_NO_SDIO | MMC_CAP2_NO_MMC;
+		host->mmc->f_max = 50000000;
+		msm_host->sd1_pins = devm_pinctrl_get(&pdev->dev);
+		if (IS_ERR(msm_host->sd1_pins)) {
+			ret = PTR_ERR(msm_host->sd1_pins);
+			goto pltfm_free;
+		}
+		msm_host->sd1_active = pinctrl_lookup_state(msm_host->sd1_pins, "active");
+		msm_host->sd1_sleep = pinctrl_lookup_state(msm_host->sd1_pins, "sleep");
+		if (IS_ERR(msm_host->sd1_active) || IS_ERR(msm_host->sd1_sleep)) {
+			ret = IS_ERR(msm_host->sd1_active) ?
+				PTR_ERR(msm_host->sd1_active) : PTR_ERR(msm_host->sd1_sleep);
+			goto pltfm_free;
+		}
+		ret = sdhci_msm_set_pincfg(msm_host, true);
+		if (ret)
+			goto pltfm_free;
+		dev_info(&pdev->dev, "A52 SDHC R02_NATIVE_DT width=4 max_hz=50000000\n");
+	}
 
 	/*
 	 * Based on the compatible string, load the required msm host info from
@@ -2675,7 +2923,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	}
 
 	/* Setup main peripheral bus clock */
-	clk = devm_clk_get(&pdev->dev, "iface");
+	clk = devm_clk_get(&pdev->dev, a52_sd1 ? "iface_clk" : "iface");
 	if (IS_ERR(clk)) {
 		ret = PTR_ERR(clk);
 		dev_err(&pdev->dev, "Peripheral clk setup failed (%d)\n", ret);
@@ -2684,7 +2932,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	msm_host->bulk_clks[1].clk = clk;
 
 	/* Setup SDC MMC clock */
-	clk = devm_clk_get(&pdev->dev, "core");
+	clk = devm_clk_get(&pdev->dev, a52_sd1 ? "core_clk" : "core");
 	if (IS_ERR(clk)) {
 		ret = PTR_ERR(clk);
 		dev_err(&pdev->dev, "SDC MMC clk setup failed (%d)\n", ret);
@@ -2697,7 +2945,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	if (ret)
 		goto bus_clk_disable;
 
-	msm_host->opp_table = dev_pm_opp_set_clkname(&pdev->dev, "core");
+	msm_host->opp_table = dev_pm_opp_set_clkname(&pdev->dev, a52_sd1 ? "core_clk" : "core");
 	if (IS_ERR(msm_host->opp_table)) {
 		ret = PTR_ERR(msm_host->opp_table);
 		goto bus_clk_disable;
@@ -2711,7 +2959,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	}
 
 	/* Vote for maximum clock rate for maximum performance */
-	ret = dev_pm_opp_set_rate(&pdev->dev, INT_MAX);
+	ret = dev_pm_opp_set_rate(&pdev->dev, a52_sd1 ? 50000000 : INT_MAX);
 	if (ret)
 		dev_warn(&pdev->dev, "core clock boost failed\n");
 
@@ -2725,7 +2973,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 		clk = NULL;
 	msm_host->bulk_clks[3].clk = clk;
 
-	clk = sdhci_msm_ice_get_clk(&pdev->dev);
+	clk = a52_sd1 ? NULL : sdhci_msm_ice_get_clk(&pdev->dev);
 	if (IS_ERR(clk))
 		clk = NULL;
 	msm_host->bulk_clks[4].clk = clk;
@@ -2843,6 +3091,8 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "Request IRQ failed (%d)\n", ret);
 		goto clk_disable;
 	}
+	if (a52_sd1)
+		msm_host->sd1_irq_owned = true;
 
 	msm_host->mmc->caps |= MMC_CAP_WAIT_WHILE_BUSY | MMC_CAP_NEED_RSP_BUSY;
 
@@ -2856,13 +3106,38 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	host->mmc_host_ops.start_signal_voltage_switch =
 		sdhci_msm_start_signal_voltage_switch;
 	host->mmc_host_ops.execute_tuning = sdhci_msm_execute_tuning;
-	if (of_property_read_bool(node, "supports-cqe"))
+	if (a52_sd1)
+		dev_info(&pdev->dev, "A52 SDHC ICE_DISABLED reason=SD_SLOT_NO_CQE\n");
+	if (a52_sd1) {
+		/* Clear capabilities after generic setup, before card scanning. */
+		ret = sdhci_setup_host(host);
+		if (!ret) {
+			host->mmc->caps &= ~(MMC_CAP_8_BIT_DATA | MMC_CAP_UHS | MMC_CAP_1_8V_DDR);
+			host->mmc->caps2 &= ~(MMC_CAP2_HS200 | MMC_CAP2_HS400 | MMC_CAP2_HS400_ES |
+				MMC_CAP2_CQE | MMC_CAP2_CQE_DCMD);
+			host->mmc->caps2 |= MMC_CAP2_NO_SDIO | MMC_CAP2_NO_MMC;
+			host->flags &= ~(SDHCI_SIGNALING_180 | SDHCI_SIGNALING_120);
+			host->flags |= SDHCI_SIGNALING_330;
+			host->mmc_host_ops.request = a52_sd1_request;
+			host->mmc_host_ops.request_atomic = a52_sd1_request_atomic;
+			host->mmc->f_max = min(host->mmc->f_max, 50000000U);
+			ret = READ_ONCE(msm_host->sd1_power_error);
+			if (!ret)
+				ret = __sdhci_add_host(host);
+			if (ret)
+				sdhci_cleanup_host(host);
+		}
+	} else if (of_property_read_bool(node, "supports-cqe"))
 		ret = sdhci_msm_cqe_add_host(host, pdev);
 	else
 		ret = sdhci_add_host(host);
 	if (ret)
 		goto pm_runtime_disable;
 
+	if (a52_sd1)
+		dev_info(&pdev->dev, "A52 SDHC probe rc=0 clk_iface=%lu clk_core=%lu vmmc=%d vqmmc=%d\n",
+			clk_get_rate(msm_host->bulk_clks[1].clk), clk_get_rate(msm_host->bulk_clks[0].clk),
+			regulator_get_voltage(host->mmc->supply.vmmc), regulator_get_voltage(host->mmc->supply.vqmmc));
 	pm_runtime_mark_last_busy(&pdev->dev);
 	pm_runtime_put_autosuspend(&pdev->dev);
 
@@ -2873,6 +3148,8 @@ pm_runtime_disable:
 	pm_runtime_set_suspended(&pdev->dev);
 	pm_runtime_put_noidle(&pdev->dev);
 clk_disable:
+	if (a52_sd1)
+		a52_sd1_power_cleanup(host, true);
 	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
 				   msm_host->bulk_clks);
 opp_cleanup:
@@ -2883,6 +3160,12 @@ bus_clk_disable:
 	if (!IS_ERR(msm_host->bus_clk))
 		clk_disable_unprepare(msm_host->bus_clk);
 pltfm_free:
+	if (a52_sd1 && !IS_ERR_OR_NULL(msm_host->sd1_pins) &&
+	    !IS_ERR_OR_NULL(msm_host->sd1_sleep)) {
+		int pin_rc = sdhci_msm_set_pincfg(msm_host, false);
+		if (pin_rc)
+			dev_err(&pdev->dev, "A52 SDHC error cleanup pin rc=%d\n", pin_rc);
+	}
 	sdhci_pltfm_free(pdev);
 	return ret;
 }
@@ -2892,18 +3175,25 @@ static int sdhci_msm_remove(struct platform_device *pdev)
 	struct sdhci_host *host = platform_get_drvdata(pdev);
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
-	int dead = (readl_relaxed(host->ioaddr + SDHCI_INT_STATUS) ==
-		    0xffffffff);
+	int dead;
+	int pm_rc = 0;
 
+	if (msm_host->a52_sd1)
+		pm_rc = pm_runtime_get_sync(&pdev->dev);
+	dead = pm_rc < 0 || (readl_relaxed(host->ioaddr + SDHCI_INT_STATUS) == 0xffffffff);
 	sdhci_remove_host(host, dead);
+	if (msm_host->a52_sd1)
+		a52_sd1_power_cleanup(host, !dead);
 
 	dev_pm_opp_of_remove_table(&pdev->dev);
 	dev_pm_opp_put_clkname(msm_host->opp_table);
-	pm_runtime_get_sync(&pdev->dev);
+	if (!msm_host->a52_sd1)
+		pm_runtime_get_sync(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	pm_runtime_put_noidle(&pdev->dev);
 
-	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
+	if (!msm_host->a52_sd1 || pm_rc >= 0)
+		clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
 				   msm_host->bulk_clks);
 	if (!IS_ERR(msm_host->bus_clk))
 		clk_disable_unprepare(msm_host->bus_clk);
@@ -2917,6 +3207,11 @@ static __maybe_unused int sdhci_msm_runtime_suspend(struct device *dev)
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
 
+	if (msm_host->a52_sd1) {
+		int ret = sdhci_msm_set_pincfg(msm_host, false);
+		if (ret)
+			return ret;
+	}
 	/* Drop the performance vote */
 	dev_pm_opp_set_rate(dev, 0);
 	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
@@ -2942,12 +3237,28 @@ static __maybe_unused int sdhci_msm_runtime_resume(struct device *dev)
 	 */
 	if (msm_host->restore_dll_config && msm_host->clk_rate) {
 		ret = sdhci_msm_restore_sdr_dll_config(host);
-		if (ret)
+		if (ret) {
+			if (msm_host->a52_sd1)
+				clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks), msm_host->bulk_clks);
 			return ret;
+		}
 	}
 
-	dev_pm_opp_set_rate(dev, msm_host->clk_rate);
+	ret = dev_pm_opp_set_rate(dev, msm_host->clk_rate);
+	if (ret && msm_host->a52_sd1) {
+		WRITE_ONCE(msm_host->sd1_power_error, ret);
+		clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks), msm_host->bulk_clks);
+		return ret;
+	}
 
+	if (msm_host->a52_sd1) {
+		ret = sdhci_msm_set_pincfg(msm_host, true);
+		if (ret) {
+			clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks), msm_host->bulk_clks);
+			return ret;
+		}
+		return 0;
+	}
 	return sdhci_msm_ice_resume(msm_host);
 }
 
