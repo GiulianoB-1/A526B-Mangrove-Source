@@ -2779,8 +2779,6 @@ static int a52_sd1_request_error(struct mmc_host *mmc, struct mmc_request *mrq)
 	struct sdhci_msm_host *msm = sdhci_pltfm_priv(sdhci_priv(host));
 	int rc = READ_ONCE(msm->sd1_power_error);
 
-	if (mrq->data && (mrq->data->flags & MMC_DATA_WRITE))
-		return -EROFS;
 	if (rc)
 		return rc;
 	if (!mmc->regulator_enabled || !msm->vqmmc_enabled)
@@ -2850,7 +2848,6 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	msm_host->mmc = host->mmc;
 	msm_host->pdev = pdev;
 	msm_host->a52_sd1 = a52_sd1;
-	host->mmc->a52_sd1_ro = a52_sd1;
 	if (a52_sd1)
 		host->quirks2 |= SDHCI_QUIRK2_NO_1_8_V;
 
