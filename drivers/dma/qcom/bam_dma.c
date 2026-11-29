@@ -390,6 +390,9 @@ struct bam_device {
 	bool controlled_remotely;
 	bool powered_remotely;
 	u32 active_channels;
+	/* A52 adapter supplies only the two hardware-validated EE1 pipes. */
+	u32 a52_allowed_pipes;
+	bool a52_restrict_pipes;
 
 	const struct reg_offset_data *layout;
 
@@ -537,6 +540,10 @@ static int bam_alloc_chan(struct dma_chan *chan)
 {
 	struct bam_chan *bchan = to_bam_chan(chan);
 	struct bam_device *bdev = bchan->bdev;
+
+	if (bdev->a52_restrict_pipes &&
+	    (bchan->id >= 31 || !(bdev->a52_allowed_pipes & BIT(bchan->id))))
+		return -EPERM;
 
 	if (bchan->fifo_virt)
 		return 0;
@@ -840,6 +847,9 @@ static u32 process_channel_irqs(struct bam_device *bdev)
 	struct bam_async_desc *async_desc, *tmp;
 
 	srcs = readl_relaxed(bam_addr(bdev, 0, BAM_IRQ_SRCS_EE));
+
+	if (bdev->a52_restrict_pipes)
+		srcs &= bdev->a52_allowed_pipes;
 
 	/* return early if no pipe/channel interrupts are present */
 	if (!(srcs & P_IRQ))
@@ -1187,6 +1197,9 @@ static struct dma_chan *bam_dma_xlate(struct of_phandle_args *dma_spec,
 	request = dma_spec->args[0];
 	if (request >= bdev->num_channels)
 		return NULL;
+	if (bdev->a52_restrict_pipes &&
+	    (request >= 31 || !(bdev->a52_allowed_pipes & BIT(request))))
+		return NULL;
 
 	return dma_get_slave_channel(&(bdev->channels[request].vc.chan));
 }
@@ -1312,6 +1325,21 @@ static int bam_dma_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(bdev->dev, "failed to prepare/enable clock\n");
 		return ret;
+	}
+
+	/* The adapter must prove ownership while the QMI vote is held. */
+	bdev->a52_restrict_pipes = of_property_read_bool(pdev->dev.of_node,
+						"a52,legacy-slim-bam");
+	if (bdev->a52_restrict_pipes) {
+		ret = of_property_read_u32(pdev->dev.of_node, "a52,allowed-pipes",
+					   &bdev->a52_allowed_pipes);
+		if (ret || !bdev->powered_remotely || !bdev->controlled_remotely ||
+		    bdev->ee != 1 || !bdev->num_channels || bdev->num_channels > 31 ||
+		    hweight32(bdev->a52_allowed_pipes) != 2 ||
+		    (bdev->a52_allowed_pipes >> bdev->num_channels)) {
+			ret = -EINVAL;
+			goto err_disable_clk;
+		}
 	}
 
 	/* A remote-powered BAM must never discover counts through probe MMIO. */
