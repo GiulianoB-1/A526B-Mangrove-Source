@@ -1100,7 +1100,8 @@ struct snd_soc_card {
 
 	void *drvdata;
 
-	ANDROID_KABI_RESERVE(1);
+	/* Opt-in static link indices are the userspace PCM ABI. */
+	ANDROID_KABI_USE(1, bool p487_stable_pcm_ids);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);

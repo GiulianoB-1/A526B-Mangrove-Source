@@ -435,6 +435,23 @@ static struct snd_soc_pcm_runtime *soc_new_pcm_runtime(
 	struct device *dev;
 	int ret;
 	int stream;
+	int num = card->num_rtd;
+	int idx;
+
+	/* Only static machine links have a reserved PCM index. Reject
+	 * topology-created links on this opt-in card instead of colliding.
+	 */
+	if (card->p487_stable_pcm_ids) {
+		for (idx = 0; idx < card->num_links; idx++)
+			if (dai_link == &card->dai_link[idx])
+				break;
+		if (idx == card->num_links) {
+			dev_err(card->dev, "P487 PCMNUM non-static link rejected: %s\n",
+				dai_link->name);
+			return NULL;
+		}
+		num = idx;
+	}
 
 	/*
 	 * for rtd->dev
@@ -496,7 +513,8 @@ static struct snd_soc_pcm_runtime *soc_new_pcm_runtime(
 	rtd->num_codecs	= dai_link->num_codecs;
 	rtd->card	= card;
 	rtd->dai_link	= dai_link;
-	rtd->num	= card->num_rtd++;
+	rtd->num	= num;
+	card->num_rtd++;
 
 	/* see for_each_card_rtds */
 	list_add_tail(&rtd->list, &card->rtd_list);

@@ -7000,6 +7000,8 @@ static int msm_populate_dai_link_component_of_node(
 	}
 
 	for (i = 0; i < card->num_links; i++) {
+		if (dai_link[i].ignore)
+			continue;
 		if (dai_link[i].platforms->of_node && dai_link[i].cpus->of_node)
 			continue;
 
@@ -7250,6 +7252,7 @@ static struct snd_soc_card *p480_copy_card_links(struct device *dev,
 		}
 	}
 	card->dai_link = links;
+	card->p487_stable_pcm_ids = true;
 	return card;
 }
 
@@ -7861,15 +7864,13 @@ static const char *p480_skip_reason(const struct snd_soc_card *card,
 
 static int p480_filter_links(struct snd_soc_card *card)
 {
-	int i, used = 0;
+	int i;
 	bool wsa_init_skipped = false;
 	struct snd_soc_dai_link *rx0 = NULL;
 	int init_count = 0;
 
 	p480_skipped = 0;
-	/* Only the probe-owned link table may be compacted. The donor
-	 * templates and their component arrays must remain untouched.
-	 */
+	/* Keep original link positions; ignored links never create an rtd. */
 	for (i = 0; i < card->num_links; i++) {
 		struct snd_soc_dai_link *link = &card->dai_link[i];
 		const char *reason = p480_skip_reason(card, link);
@@ -7881,14 +7882,11 @@ static int p480_filter_links(struct snd_soc_card *card)
 				wsa_init_skipped = true;
 			dev_info(card->dev, "P480 A3c LINK_SKIPPED name=%s reason=%s\n",
 				 link->name ? link->name : "UNNAMED", reason);
+			link->ignore = 1;
 			p480_skipped++;
 			continue;
 		}
-		if (i != used)
-			card->dai_link[used] = *link;
-		used++;
 	}
-	card->num_links = used;
 
 	/* Transfer the donor's initialization only if WSA RX0 was skipped.
 	 * Both endpoints use bolero. Never modify a static link template.
@@ -7896,6 +7894,8 @@ static int p480_filter_links(struct snd_soc_card *card)
 	for (i = 0; i < card->num_links; i++) {
 		struct snd_soc_dai_link *link = &card->dai_link[i];
 
+		if (link->ignore)
+			continue;
 		if (link->init == msm_int_audrx_init)
 			init_count++;
 		if (link->no_pcm &&
@@ -7918,7 +7918,7 @@ static int p480_filter_links(struct snd_soc_card *card)
  */
 static void p480_filter_optional_mi2s(struct snd_soc_card *card)
 {
-	int i, used = 0;
+	int i;
 
 	for (i = 0; i < card->num_links; i++) {
 		struct snd_soc_dai_link *link = &card->dai_link[i];
@@ -7929,19 +7929,18 @@ static void p480_filter_optional_mi2s(struct snd_soc_card *card)
 			link->id == MSM_BACKEND_DAI_SENARY_MI2S_RX ||
 			link->id == MSM_BACKEND_DAI_SENARY_MI2S_TX;
 
+		if (link->ignore)
+			continue;
 		if (optional && link->num_cpus &&
 		    !snd_soc_find_dai_with_mutex(&link->cpus[0])) {
 			dev_info(card->dev,
 				 "P480 A3c LINK_SKIPPED name=%s reason=MI2S_CPU_DAI_UNRESOLVED\n",
 				 n);
+			link->ignore = 1;
 			p480_skipped++;
 			continue;
 		}
-		if (used != i)
-			card->dai_link[used] = *link;
-		used++;
 	}
-	card->num_links = used;
 }
 
 /* Linux 5.10's soc_new_pcm() requires each requested DPCM direction
@@ -7955,7 +7954,7 @@ static void p480_filter_optional_mi2s(struct snd_soc_card *card)
  */
 static int p480_filter_cpu_stream_directions(struct snd_soc_card *card)
 {
-	int i, j, used = 0;
+	int i, j;
 
 	for (i = 0; i < card->num_links; i++) {
 		struct snd_soc_dai_link *link = &card->dai_link[i];
@@ -7964,6 +7963,8 @@ static int p480_filter_cpu_stream_directions(struct snd_soc_card *card)
 		bool clear_playback, clear_capture;
 		const char *reason = NULL;
 
+		if (link->ignore)
+			continue;
 		if (!link->no_pcm && !link->dynamic)
 			goto keep;
 
@@ -8012,6 +8013,7 @@ static int p480_filter_cpu_stream_directions(struct snd_soc_card *card)
 			dev_info(card->dev,
 				 "P480 A3c LINK_SKIPPED name=%s reason=%s\n",
 				 name, reason);
+			link->ignore = 1;
 			p480_skipped++;
 			continue;
 		}
@@ -8032,11 +8034,7 @@ keep:
 		dev_info(card->dev,
 			 "P480 A3c LINK_KEPT name=%s playback=%d capture=%d\n",
 			 name, link->dpcm_playback, link->dpcm_capture);
-		if (i != used)
-			card->dai_link[used] = *link;
-		used++;
 	}
-	card->num_links = used;
 	return 0;
 }
 
@@ -8066,7 +8064,9 @@ static int p485_validate_wcd938x_routes(struct snd_soc_card *card)
 			has_wcd938x = true;
 	}
 	/* A retained link could also bind a WCD937x codec. */
-	for (i = 0; i < card->num_links; i++)
+	for (i = 0; i < card->num_links; i++) {
+		if (card->dai_link[i].ignore)
+			continue;
 		for (j = 0; j < card->dai_link[i].num_codecs; j++) {
 			struct snd_soc_dai *dai = snd_soc_find_dai_with_mutex(
 						&card->dai_link[i].codecs[j]);
@@ -8078,7 +8078,7 @@ static int p485_validate_wcd938x_routes(struct snd_soc_card *card)
 				return -EPROBE_DEFER;
 			}
 		}
-
+	}
 
 	if (has_wcd938x && card->num_of_dapm_routes != 27) {
 		dev_err(card->dev, "P485 ROUTES unexpected count=%d\n",
@@ -8122,6 +8122,8 @@ static void p480_log_deferred_components(struct snd_soc_card *card)
 
 	for (i = 0; i < card->num_links; i++) {
 		link = &card->dai_link[i];
+		if (link->ignore)
+			continue;
 		for (j = 0; j < link->num_cpus; j++) {
 			struct snd_soc_dai_link_component *c = &link->cpus[j];
 
@@ -8221,7 +8223,7 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	ret = p480_filter_links(card);
 	if (ret)
 		goto err;
-	if (!card->num_links) {
+	if (card->num_links == p480_skipped) {
 		ret = -ENODEV;
 		goto err;
 	}
@@ -8233,14 +8235,14 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 
 	/* Only run this after CPU OF-node population. */
 	p480_filter_optional_mi2s(card);
-	if (!card->num_links) {
+	if (card->num_links == p480_skipped) {
 		ret = -ENODEV;
 		goto err;
 	}
 	ret = p480_filter_cpu_stream_directions(card);
 	if (ret)
 		goto err;
-	if (!card->num_links) {
+	if (card->num_links == p480_skipped) {
 		ret = -ENODEV;
 		goto err;
 	}
@@ -8261,7 +8263,8 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 		int i, count = 0;
 
 		for (i = 0; i < card->num_links; i++)
-			if (card->dai_link[i].init == msm_int_audrx_init)
+			if (!card->dai_link[i].ignore &&
+			    card->dai_link[i].init == msm_int_audrx_init)
 				count++;
 		if (count != 1) {
 			dev_err(card->dev, "P480 A3c RX_INIT_LINK_COUNT_INVALID count=%d\n",
@@ -8280,18 +8283,18 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	/* ASoC bind failure has already cleaned card resources. Retry once,
 	 * only after TAS itself reported failure, with QUIN removed. */
 	if (ret && !a52_p487_tas_ready()) {
-		int i, kept = 0, before = card->num_links;
-		for (i = 0; i < before; i++) {
+		int i, removed = 0;
+		for (i = 0; i < card->num_links; i++) {
 			struct snd_soc_dai_link *link = &card->dai_link[i];
-			if (link->id == MSM_BACKEND_DAI_QUINARY_MI2S_RX ||
-			    link->id == MSM_BACKEND_DAI_QUINARY_MI2S_TX) {
+			if (!link->ignore &&
+			    (link->id == MSM_BACKEND_DAI_QUINARY_MI2S_RX ||
+			     link->id == MSM_BACKEND_DAI_QUINARY_MI2S_TX)) {
+				link->ignore = 1;
 				p480_skipped++;
-				continue;
+				removed++;
 			}
-			card->dai_link[kept++] = *link;
 		}
-		if (kept != before) {
-			card->num_links = kept;
+		if (removed) {
 			dev_warn(card->dev, "P487 TAS_PROBE_FAILED retry card without QUIN rc=%d\n", ret);
 			ret = devm_snd_soc_register_card(&pdev->dev, card);
 		}
@@ -8299,8 +8302,18 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 #endif
 	dev_info(&pdev->dev,
 		"P480 A3c CARD register rc=%d name=%s links=%d skipped=%d\n",
-		ret, card->name, card->num_links, p480_skipped);
+		ret, card->name, card->num_links - p480_skipped, p480_skipped);
 	if (!ret) {
+		int i;
+
+		for (i = 0; i < card->num_links; i++) {
+			struct snd_soc_dai_link *link = &card->dai_link[i];
+
+			dev_info(card->dev,
+				 "P487 PCMNUM dev=%d link=%s stream=%s fe_id=%d state=%s\n",
+				 i, link->name ?: "UNNAMED", link->stream_name ?: "NONE",
+				 link->id, link->ignore ? "ignored" : "kept");
+		}
 		dev_info(&pdev->dev,
 			 "P480 A3c ROUTES added=%d failed=0\n",
 			 card->num_of_dapm_routes);
