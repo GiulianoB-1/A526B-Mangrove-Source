@@ -63,7 +63,8 @@ elif args.variant == "P487-SPK3":
     runtime = [x for x in changed if not x.startswith(("ci/", ".github/"))]
     assert runtime == ["drivers/soc/qcom/p472_tg_audio/a3c/p480_adm_compat.h"], runtime
     adm = Path("drivers/soc/qcom/p472_tg_audio/a3c/p480_adm_compat.h").read_text()
-    orig = git("show", BASE + ":drivers/soc/qcom/p472_tg_audio/a3c/p480_adm_compat.h")
+    # Preserve exact source whitespace; git() strips trailing newlines.
+    orig = subprocess.check_output(["git", "show", BASE + ":drivers/soc/qcom/p472_tg_audio/a3c/p480_adm_compat.h"], text=True)
     assert adm.split("/* TG ADM has no frontend-specific calibration argument.")[0] == orig.split("/* The 5.4 matrix mapper")[0]
     assert adm.split("/* Applied after")[1] == orig.split("/* Applied after")[1]
     assert adm.count("return -EOPNOTSUPP;") == 2
