@@ -49,3 +49,4 @@ hci_uart-objs				:= $(hci_uart-y)
 
 # P473_B0_NATIVE_SE1_FIFO_GUARD_V2
 obj-$(CONFIG_P473_TG_BTPOWER) += bluetooth_power_p473.o
+obj-$(CONFIG_A52_BTFM_T1) += btfm_slim_a52.o

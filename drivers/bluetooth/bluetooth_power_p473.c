@@ -19,6 +19,7 @@
 #include <linux/of_gpio.h>
 #include <linux/delay.h>
 #include <linux/bluetooth-power.h>
+#include <linux/btfm-slim-a52.h>
 #include <linux/slab.h>
 #include <linux/regulator/consumer.h>
 #include <linux/clk.h>
@@ -1141,7 +1142,9 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case BT_CMD_SLIM_TEST:
-#if defined CONFIG_BT_SLIM_QCA6390 || defined CONFIG_BTFM_SLIM_WCN3990
+#if IS_ENABLED(CONFIG_A52_BTFM_T1)
+		ret = pwr_state ? a52_btfm_slim_test() : -EHOSTDOWN;
+#elif defined CONFIG_BT_SLIM_QCA6390 || defined CONFIG_BTFM_SLIM_WCN3990
 		if (!bt_power_pdata->slim_dev) {
 			BT_PWR_ERR("slim_dev is null\n");
 			ret = -EINVAL; goto p473_b1_ioctl_out;

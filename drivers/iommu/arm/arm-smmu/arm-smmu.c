@@ -3008,6 +3008,17 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 		ret = a52_arm_smmu_apply_display_actlr(smmu_domain, fwspec, dev);
 	}
 
+	/* P490: report the assigned bank, never guess or change it. */
+	if (!ret && dev->of_node &&
+	    of_property_read_bool(dev->of_node, "a52,legacy-slim-bam") &&
+	    fwspec->num_ids == 1 &&
+	    FIELD_GET(ARM_SMMU_SMR_ID, fwspec->ids[0]) == 0x1026 &&
+	    FIELD_GET(ARM_SMMU_SMR_MASK, fwspec->ids[0]) == 0 &&
+	    domain->type == IOMMU_DOMAIN_DMA &&
+	    smmu_domain->stage != ARM_SMMU_DOMAIN_BYPASS)
+		dev_info(dev, "P490 NGD_DMA sid=0x1026 cb=%u rc=0\n",
+			 smmu_domain->cfg.cbndx);
+
 	/*
 	 * Setup an autosuspend delay to avoid bouncing runpm state.
 	 * Otherwise, if a driver for a suspended consumer device

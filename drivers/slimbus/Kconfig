@@ -41,4 +41,13 @@ config A52_NGD_LEGACY
 	  Build the A52-only legacy resource translation and powered BAM
 	  discovery helper. Keep disabled until the NGD and BTFM lifecycle
 	  integration is complete and reviewed.
+
+config A52_BTFM_T1
+	bool "A52 WCN3990 physical SLIMbus codec discovery (T1)"
+	depends on A52_NGD_LEGACY && BT=y && SND_SOC=y && P473_TG_BTPOWER=y
+	default n
+	help
+	  Bind the recovered WCN3990 PGD/IFD, read real hardware revision,
+	  and register the physical component and TG DAI descriptions.
+	  Stream operations remain explicitly unavailable in T1.
 endif
