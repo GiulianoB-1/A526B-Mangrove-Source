@@ -47,17 +47,54 @@ jobs:
           cp ci/build.config out/.config
           make O="$PWD/out" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 olddefconfig
           cmp ci/build.config out/.config
-      - name: Compile only modified source objects (no boot image)
+      - name: Compile production-enabled modified VFS objects
+        if: github.ref_name == 'review/p489-stor1-sdcardfs'
         run: |
           set -Eeuo pipefail
-          if [[ "$GITHUB_REF_NAME" == review/p490-bta1-slimbus-a2dp ]]; then
-            targets=(drivers/dma/qcom/bam_dma.o drivers/slimbus/qcom-ngd-ctrl.o)
-          else
-            targets=(fs/namei.o fs/namespace.o fs/pnode.o fs/attr.o fs/open.o fs/exec.o fs/inode.o fs/xattr.o fs/utimes.o fs/coredump.o fs/notify/inotify/inotify_user.o fs/notify/fanotify/fanotify_user.o ipc/mqueue.o security/inode.o)
-          fi
+          targets=(fs/namei.o fs/namespace.o fs/pnode.o fs/attr.o fs/open.o fs/exec.o fs/inode.o fs/xattr.o fs/utimes.o fs/coredump.o fs/notify/inotify/inotify_user.o security/inode.o)
           make O="$PWD/out" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 -j2 "${targets[@]}"
           for target in "${targets[@]}"; do
             test -s "out/$target"
             sha256sum "out/$target" >> "$GITHUB_STEP_SUMMARY"
           done
+          cmp ci/build.config out/.config
+      - name: Configure isolated compile-only output for disabled objects
+        run: |
+          set -Eeuo pipefail
+          mkdir -p out_probe
+          cp ci/build.config out_probe/.config
+          if [[ "$GITHUB_REF_NAME" == review/p490-bta1-slimbus-a2dp ]]; then
+            symbols=(SLIMBUS SLIM_QCOM_NGD_CTRL QCOM_BAM_DMA)
+          else
+            symbols=(POSIX_MQUEUE FANOTIFY)
+          fi
+          for symbol in "${symbols[@]}"; do
+            scripts/config --file out_probe/.config --enable "$symbol"
+          done
+          make O="$PWD/out_probe" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 olddefconfig
+          for symbol in "${symbols[@]}"; do
+            grep -Fx "CONFIG_$symbol=y" out_probe/.config
+          done
+          echo 'Temporary object-probe config diff (not production):' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          scripts/diffconfig ci/build.config out_probe/.config >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cmp ci/build.config out/.config
+      - name: Compile previously disabled objects (no image)
+        run: |
+          set -Eeuo pipefail
+          if [[ "$GITHUB_REF_NAME" == review/p490-bta1-slimbus-a2dp ]]; then
+            targets=(drivers/dma/qcom/bam_dma.o drivers/slimbus/qcom-ngd-ctrl.o)
+          else
+            targets=(fs/notify/fanotify/fanotify_user.o ipc/mqueue.o)
+          fi
+          make O="$PWD/out_probe" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 -j2 "${targets[@]}"
+          for target in "${targets[@]}"; do
+            test -s "out_probe/$target"
+            sha256sum "out_probe/$target" >> "$GITHUB_STEP_SUMMARY"
+          done
+          cmp ci/build.config out/.config
+          git diff --exit-code HEAD -- ci/build.config ci/build-manifest.json
+          test ! -e out/arch/arm64/boot/Image
+          test ! -e out_probe/arch/arm64/boot/Image
           echo 'Object compile PASS only; not a kernel build or flash candidate.' >> "$GITHUB_STEP_SUMMARY"
