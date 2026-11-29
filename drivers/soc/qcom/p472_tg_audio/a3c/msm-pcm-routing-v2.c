@@ -29,6 +29,7 @@
 #include <dsp/q6lsm.h>
 #include <dsp/q6core.h>
 #include <dsp/q6common.h>
+#include <dsp/sec_adaptation.h>
 #include <dsp/audio_cal_utils.h>
 #include <linux/build_bug.h>
 
@@ -32111,6 +32112,222 @@ done:
 	return ret;
 }
 
+static bool p487_sb_matches_fe(int stream, enum sb_type func_type)
+{
+	int ret = false;
+
+	switch (func_type) {
+	case SB_DISABLE:
+		if ((stream == MSM_FRONTEND_DAI_MULTIMEDIA4) ||
+		    (stream == MSM_FRONTEND_DAI_MULTIMEDIA6) ||
+		    (stream == MSM_FRONTEND_DAI_MULTIMEDIA11))
+			ret = true;
+		break;
+	case SB_ENABLE:
+		if ((stream == MSM_FRONTEND_DAI_MULTIMEDIA4) ||
+		    (stream == MSM_FRONTEND_DAI_MULTIMEDIA6))
+			ret = true;
+		break;
+	case SB_RINGTONE:
+		if (stream == MSM_FRONTEND_DAI_MULTIMEDIA11)
+			ret = true;
+		break;
+	case SB_REARLEFT:
+	case SB_REARRIGHT:
+	case SB_FRONTLEFT:
+	case SB_FRONTRIGHT:
+		if (stream == MSM_FRONTEND_DAI_MULTIMEDIA1)
+			ret = true;
+		break;
+	case SB_ROTATION:
+		if ((stream == MSM_FRONTEND_DAI_MULTIMEDIA1) ||
+		    (stream == MSM_FRONTEND_DAI_MULTIMEDIA4) ||
+		    (stream == MSM_FRONTEND_DAI_MULTIMEDIA6))
+			ret = true;
+		break;
+	case SB_ROTATION_LL:
+		if (stream == MSM_FRONTEND_DAI_MULTIMEDIA5)
+			ret = true;
+		break;
+	case SB_ROTATION_RINGTONE:
+		if (stream == MSM_FRONTEND_DAI_MULTIMEDIA11)
+			ret = true;
+		break;
+	case SB_FLATMOTION:
+		if ((stream == MSM_FRONTEND_DAI_MULTIMEDIA1) ||
+		    (stream == MSM_FRONTEND_DAI_MULTIMEDIA11))
+			ret = true;
+		break;
+	case SB_VOLUME:
+		if (stream == MSM_FRONTEND_DAI_MULTIMEDIA1)
+			ret = true;
+		break;
+	default:
+		pr_info("%s: unknown function type\n", __func__);
+		break;
+	}
+
+	return ret;
+}
+
+/* P487-SPK5: only the TG SoundBooster controls, no full adaptation.
+ * The routing mutex covers the active FE/COPP map and the DSP send.
+ * The HAL's last requested values are cached; never replay implicitly.
+ */
+enum p487_sb_ctl { P487_SB_ENABLE, P487_SB_VOLUME, P487_SB_ROTATION,
+	P487_SB_FLATMOTION, P487_SB_FM, P487_SB_COUNT };
+static u32 p487_sb_requested[P487_SB_COUNT][2];
+
+static int p487_sb_info(struct snd_kcontrol *kcontrol,
+			struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = kcontrol->private_value == P487_SB_ROTATION ? 2 : 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = 65535;
+	return 0;
+}
+
+static int p487_sb_get(struct snd_kcontrol *kcontrol,
+		       struct snd_ctl_elem_value *ucontrol)
+{
+	unsigned int ctl = kcontrol->private_value;
+
+	mutex_lock(&routing_lock);
+	ucontrol->value.integer.value[0] = p487_sb_requested[ctl][0];
+	if (ctl == P487_SB_ROTATION)
+		ucontrol->value.integer.value[1] = p487_sb_requested[ctl][1];
+	mutex_unlock(&routing_lock);
+	return 0;
+}
+
+/* TG uses the speaker BE and the first mapped COPP matching the FE
+ * selector, not the first arbitrary COPP on the port.
+ */
+static int p487_sb_find_copp(int port, enum sb_type type)
+{
+	int be, fe, idx;
+	unsigned long copp;
+
+	for (be = 0; be < MSM_BACKEND_DAI_MAX; be++)
+		if (msm_bedais[be].port_id == port)
+			break;
+	if (be == MSM_BACKEND_DAI_MAX)
+		return -EINVAL;
+	for_each_set_bit(fe, &msm_bedais[be].fe_sessions[0],
+			 MSM_FRONTEND_DAI_MM_SIZE) {
+		if (!p487_sb_matches_fe(fe, type))
+			continue;
+		copp = session_copp_map[fe][SESSION_TYPE_RX][be];
+		for_each_set_bit(idx, &copp, MAX_COPPS_PER_PORT)
+			return idx;
+	}
+	return -ENODEV;
+}
+
+static int p487_sb_put(struct snd_kcontrol *kcontrol,
+		       struct snd_ctl_elem_value *ucontrol)
+{
+	unsigned int ctl = kcontrol->private_value;
+	long v = ucontrol->value.integer.value[0];
+	long v2 = ctl == P487_SB_ROTATION ? ucontrol->value.integer.value[1] : 0;
+	int port = AFE_PORT_ID_QUINARY_MI2S_RX, copp = -1, rc = 0;
+	int session;
+	bool deferred = false;
+	u32 payload, gains[8] = {0};
+	struct audio_client *ac;
+	enum sb_type type;
+	struct param_hdr_v3 hdr = {
+		.module_id = MODULE_ID_PP_SB,
+		.instance_id = INSTANCE_ID_0,
+		.param_size = sizeof(u32),
+	};
+
+	if (v < 0 || v > 65535 || v2 < 0 || v2 > 65535)
+		return -EINVAL;
+	payload = v;
+	switch (ctl) {
+	case P487_SB_ENABLE:
+		if (v >= SB_MAX)
+			return -EINVAL;
+		type = v;
+		hdr.param_id = PARAM_ID_PP_SB_PARAM;
+		break;
+	case P487_SB_VOLUME:
+		type = SB_VOLUME;
+		hdr.param_id = PARAM_ID_PP_SB_PARAMS_VOLUME;
+		break;
+	case P487_SB_ROTATION:
+		switch (v) {
+		case DEEP_OFFLOAD_MODE: type = SB_ROTATION; break;
+		case LOW_LATENCY_MODE: type = SB_ROTATION_LL; break;
+		case RINGTONE_MODE: type = SB_ROTATION_RINGTONE; break;
+		default: return -EINVAL;
+		}
+		payload = v2;
+		hdr.param_id = PARAM_ID_PP_SB_ROTATION_PARAM;
+		break;
+	case P487_SB_FLATMOTION:
+		type = SB_FLATMOTION;
+		hdr.param_id = PARAM_ID_PP_SB_FLATMOTION_PARAM;
+		break;
+	case P487_SB_FM:
+		type = SB_MAX;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	mutex_lock(&routing_lock);
+	p487_sb_requested[ctl][0] = v;
+	p487_sb_requested[ctl][1] = v2;
+	if (ctl == P487_SB_FM) {
+		/* TG FM volume is ASM multichannel gain on Media6, not ADM. */
+		port = 0;
+		session = fe_dai_map[MSM_FRONTEND_DAI_MULTIMEDIA6][SESSION_TYPE_RX].strm_id;
+		if (session <= 0 || session > ASM_ACTIVE_STREAMS_ALLOWED) {
+			deferred = true;
+			goto out;
+		}
+		ac = q6asm_get_audio_client(session);
+		if (!ac) {
+			deferred = true;
+			goto out;
+		}
+		gains[0] = gains[1] = gains[2] = v;
+		rc = q6asm_set_multich_gain(ac, 3, gains, NULL, true);
+		goto out;
+	}
+	copp = p487_sb_find_copp(port, type);
+	if (copp == -ENODEV) {
+		deferred = true;
+		goto out;
+	}
+	if (copp < 0) {
+		rc = copp;
+		goto out;
+	}
+	rc = adm_pack_and_set_one_pp_param(port, copp, hdr, (u8 *)&payload);
+out:
+	pr_info_ratelimited("P487 SB ctl=%s val=%u port=0x%x copp=%d rc=%d deferred=%d selector=%ld\n",
+			    kcontrol->id.name, payload, port, copp, rc, deferred, v);
+	mutex_unlock(&routing_lock);
+	return rc;
+}
+
+#define P487_SB_CTL(n, id) { .iface = SNDRV_CTL_ELEM_IFACE_MIXER, \
+	.name = n, .access = SNDRV_CTL_ELEM_ACCESS_READWRITE, \
+	.info = p487_sb_info, .get = p487_sb_get, .put = p487_sb_put, \
+	.private_value = id }
+static const struct snd_kcontrol_new p487_sb_controls[] = {
+	P487_SB_CTL("SB enable", P487_SB_ENABLE),
+	P487_SB_CTL("SB RX Volume", P487_SB_VOLUME),
+	P487_SB_CTL("SB rotation", P487_SB_ROTATION),
+	P487_SB_CTL("SB flatmotion", P487_SB_FLATMOTION),
+	P487_SB_CTL("SB FM RX Volume", P487_SB_FM),
+};
+#undef P487_SB_CTL
+
 #ifdef CONFIG_SEC_SND_ADAPTATION
 static bool q6audio_determine_curr_copp_idx(int stream, enum sb_type func_type)
 {
@@ -43186,6 +43403,13 @@ void msm_routing_add_doa_control(struct snd_soc_component *component)
 /* Not used but frame seems to require it */
 static int msm_routing_probe(struct snd_soc_component *component)
 {
+	int sb_rc;
+
+	sb_rc = snd_soc_add_component_controls(component, p487_sb_controls,
+					       ARRAY_SIZE(p487_sb_controls));
+	if (sb_rc)
+		dev_err(component->dev, "P487 SB register rc=%d\n", sb_rc);
+
 	snd_soc_dapm_new_controls(&component->dapm, msm_qdsp6_widgets,
 			   ARRAY_SIZE(msm_qdsp6_widgets));
 

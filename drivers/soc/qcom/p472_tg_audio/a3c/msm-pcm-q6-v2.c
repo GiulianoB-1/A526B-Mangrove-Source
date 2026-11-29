@@ -3428,11 +3428,8 @@ static int msm_pcm_add_controls(struct snd_soc_pcm_runtime *rtd)
 	if (ret)
 		pr_err("%s: pcm add controls failed:%d\n", __func__, ret);
 	ret = msm_pcm_add_app_type_controls(rtd);
-	if (ret) {
-		pr_err("%s: pcm add app type controls failed:%d\n",
-			__func__, ret);
-		return ret;
-	}
+	if (ret)
+		pr_err("P487 APPCFG register rc=%d dev=%d\n", ret, rtd->pcm->device);
 	ret = msm_pcm_add_channel_mixer_controls(rtd);
 	if (ret)
 		pr_err("%s: pcm add channel mixer controls failed:%d\n",

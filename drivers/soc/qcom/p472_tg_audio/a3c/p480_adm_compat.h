@@ -66,8 +66,7 @@ static inline int p480_native_adm_matrix_map(int fedai_id, int path,
 	int rc = p480_tg_adm_matrix_map(path, payload_map, perf_mode,
 		passthr_mode);
 
-	if (fedai_id != 0)
-		pr_info_ratelimited("P487 ADM_MAP fe=%d path=%d port0=0x%x rc=%d\n",
+	pr_info_ratelimited("P487 ADM_MAP fe=%d path=%d port0=0x%x rc=%d\n",
 			fedai_id, path, payload_map.num_copps ?
 			payload_map.port_id[0] : 0, rc);
 	return rc;
