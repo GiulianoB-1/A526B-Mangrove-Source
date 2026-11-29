@@ -10,6 +10,7 @@ int a52_ngd_bam_prepare(struct device *dev, u32 status,
 		       struct a52_ngd_bam **state);
 void a52_ngd_bam_destroy(struct device *dev, struct a52_ngd_bam **state);
 void a52_ngd_bam_quarantine(struct a52_ngd_bam *state);
+void a52_ngd_bam_block_mmio(void);
 #else
 static inline int a52_ngd_bam_prepare(struct device *dev, u32 status,
 				      struct a52_ngd_bam **state)
@@ -19,5 +20,6 @@ static inline int a52_ngd_bam_prepare(struct device *dev, u32 status,
 static inline void a52_ngd_bam_destroy(struct device *dev,
 				       struct a52_ngd_bam **state) { }
 static inline void a52_ngd_bam_quarantine(struct a52_ngd_bam *state) { }
+static inline void a52_ngd_bam_block_mmio(void) { }
 #endif
 #endif

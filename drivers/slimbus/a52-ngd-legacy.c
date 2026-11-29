@@ -346,6 +346,8 @@ static int a52_read_bam(u32 status, struct a52_ngd_bam *b)
 	b->pipes = readl_relaxed(base + A52_BAM_PIPES) & 0xff;
 	attrs = readl_relaxed(base + A52_BAM_EE1);
 	iounmap(base);
+	pr_info("P490 BAM_HW rev=0x%x pipes=%u ee_attr=0x%x status=0x%x\n",
+		rev, b->pipes, attrs, status);
 	b->ees = (rev >> 8) & 0xf;
 	b->rx = (status & 0x3fc) >> 2;
 	b->tx = b->rx + 1;
@@ -562,4 +564,9 @@ void a52_ngd_bam_quarantine(struct a52_ngd_bam *state)
 		qcom_bam_a52_quarantine(&pdev->dev);
 		put_device(&pdev->dev);
 	}
+}
+
+void a52_ngd_bam_block_mmio(void)
+{
+	qcom_bam_a52_block_mmio();
 }

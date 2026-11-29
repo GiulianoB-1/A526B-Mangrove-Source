@@ -69,6 +69,9 @@ static int slim_device_probe(struct device *dev)
 	if (ret)
 		return ret;
 
+	/* A52 BTFM probe already verified both real addresses before registration. */
+	if (sbdev->ctrl->a52_sync_txn && sbdev->is_laddr_valid)
+		return 0;
 	/* try getting the logical address after probe */
 	ret = slim_get_logical_addr(sbdev);
 	if (!ret) {
@@ -476,6 +479,8 @@ static int slim_device_alloc_laddr(struct slim_device *sbdev,
 	return 0;
 
 err:
+	if (ctrl->a52_sync_txn)
+		sbdev->is_laddr_valid = false;
 	mutex_unlock(&ctrl->lock);
 	return ret;
 
@@ -538,7 +543,8 @@ EXPORT_SYMBOL_GPL(slim_device_report_present);
  */
 int slim_get_logical_addr(struct slim_device *sbdev)
 {
-	if (!sbdev->is_laddr_valid)
+	/* A52 queries must not mistake a cached address for physical presence. */
+	if (!sbdev->is_laddr_valid || sbdev->ctrl->a52_sync_txn)
 		return slim_device_alloc_laddr(sbdev, false);
 
 	return 0;

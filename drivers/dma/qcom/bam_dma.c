@@ -538,12 +538,27 @@ static void bam_chan_init_hw(struct bam_chan *bchan,
  *
  * This function allocates the FIFO descriptor memory
  */
+/* A52 has one dynamic remote BAM. Set before waiting for NGD setup locks. */
+static bool a52_remote_lost;
+
+void qcom_bam_a52_block_mmio(void)
+{
+	WRITE_ONCE(a52_remote_lost, true);
+}
+EXPORT_SYMBOL_GPL(qcom_bam_a52_block_mmio);
+
+static bool bam_a52_blocked(struct bam_device *bdev)
+{
+	return READ_ONCE(bdev->a52_quarantined) ||
+		(bdev->a52_restrict_pipes && READ_ONCE(a52_remote_lost));
+}
+
 static int bam_alloc_chan(struct dma_chan *chan)
 {
 	struct bam_chan *bchan = to_bam_chan(chan);
 	struct bam_device *bdev = bchan->bdev;
 
-	if (READ_ONCE(bdev->a52_quarantined))
+	if (bam_a52_blocked(bdev))
 		return -EHOSTDOWN;
 	if (bdev->a52_restrict_pipes &&
 	    (bchan->id >= 31 || !(bdev->a52_allowed_pipes & BIT(bchan->id))))
@@ -574,7 +589,7 @@ static int bam_pm_runtime_get_sync(struct device *dev)
 {
 	struct bam_device *bdev = dev_get_drvdata(dev);
 
-	if (bdev && READ_ONCE(bdev->a52_quarantined))
+	if (bdev && bam_a52_blocked(bdev))
 		return -EHOSTDOWN;
 	if (pm_runtime_enabled(dev))
 		return pm_runtime_get_sync(dev);
@@ -762,11 +777,11 @@ static int bam_dma_terminate_all(struct dma_chan *chan)
 	LIST_HEAD(head);
 
 	/* Never reset an uncertain remote pipe or free its live descriptors. */
-	if (READ_ONCE(bchan->bdev->a52_quarantined))
+	if (bam_a52_blocked(bchan->bdev))
 		return -EHOSTDOWN;
 	/* remove all transactions, including active transaction */
 	spin_lock_irqsave(&bchan->vc.lock, flag);
-	if (READ_ONCE(bchan->bdev->a52_quarantined)) {
+	if (bam_a52_blocked(bchan->bdev)) {
 		spin_unlock_irqrestore(&bchan->vc.lock, flag);
 		return -EHOSTDOWN;
 	}
@@ -957,7 +972,7 @@ static irqreturn_t bam_dma_irq(int irq, void *data)
 	int ret;
 
 	/* A remote-powered controller may be inaccessible while idle. */
-	if (READ_ONCE(bdev->a52_quarantined) ||
+	if (bam_a52_blocked(bdev) ||
 	    (bdev->powered_remotely && !READ_ONCE(bdev->active_channels)))
 		return IRQ_NONE;
 
@@ -1082,7 +1097,7 @@ static void bam_start_dma(struct bam_chan *bchan)
 
 	lockdep_assert_held(&bchan->vc.lock);
 
-	if (!vd || READ_ONCE(bdev->a52_quarantined))
+	if (!vd || bam_a52_blocked(bdev))
 		return;
 
 	ret = bam_pm_runtime_get_sync(bdev->dev);
@@ -1175,7 +1190,7 @@ static void dma_tasklet(struct tasklet_struct *t)
 	unsigned long flags;
 	unsigned int i;
 
-	if (READ_ONCE(bdev->a52_quarantined))
+	if (bam_a52_blocked(bdev))
 		return;
 	/* go through the channels and kick off transactions */
 	for (i = 0; i < bdev->num_channels; i++) {
@@ -1233,7 +1248,7 @@ static struct dma_chan *bam_dma_xlate(struct of_phandle_args *dma_spec,
 		return NULL;
 
 	request = dma_spec->args[0];
-	if (READ_ONCE(bdev->a52_quarantined) || request >= bdev->num_channels)
+	if (bam_a52_blocked(bdev) || request >= bdev->num_channels)
 		return NULL;
 	if (bdev->a52_restrict_pipes &&
 	    (request >= 31 || !(bdev->a52_allowed_pipes & BIT(request))))
@@ -1369,6 +1384,14 @@ static int bam_dma_probe(struct platform_device *pdev)
 	bdev->a52_restrict_pipes = of_property_read_bool(pdev->dev.of_node,
 						"a52,legacy-slim-bam");
 	if (bdev->a52_restrict_pipes) {
+		if (bam_a52_blocked(bdev)) {
+			ret = -EHOSTDOWN;
+			goto err_disable_clk;
+		}
+		/* This BAM layout writes only 32-bit FIFO and data addresses. */
+		ret = dma_set_mask_and_coherent(bdev->dev, DMA_BIT_MASK(32));
+		if (ret)
+			goto err_disable_clk;
 		ret = of_property_read_u32(pdev->dev.of_node, "a52,allowed-pipes",
 					   &bdev->a52_allowed_pipes);
 		if (ret || !bdev->powered_remotely || !bdev->controlled_remotely ||

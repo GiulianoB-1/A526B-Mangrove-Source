@@ -35,6 +35,7 @@ config SLIM_QCOM_NGD_CTRL
 config A52_NGD_LEGACY
 	bool "A52 Lagoon runtime SLIMbus OF adapter"
 	depends on SLIM_QCOM_NGD_CTRL=y && QCOM_BAM_DMA=y && OF
+	depends on QCOM_RPROC_COMMON=y
 	select OF_DYNAMIC
 	default n
 	help

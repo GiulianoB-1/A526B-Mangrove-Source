@@ -848,7 +848,8 @@ static int qcom_slim_ngd_a52_xfer(struct qcom_slim_ngd_ctrl *ctrl,
 	     (txn->mc >= SLIM_MSG_MC_BEGIN_RECONFIGURATION &&
 	      txn->mc <= SLIM_MSG_MC_RECONFIGURE_NOW)))
 		return -EOPNOTSUPP;
-	if (txn->rl < 4 || txn->rl > sizeof(packet))
+	/* Remaining length is a five-bit wire field. */
+	if (txn->rl < 4 || txn->rl > 32)
 		return -EINVAL;
 	header = SLIM_MSG_ASM_FIRST_WORD(txn->rl - 1, txn->mt,
 					txn->mc, 0, txn->la);
@@ -1179,7 +1180,7 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 {
 	struct slim_val_inf msg =  {0};
 	u8 failed_ea[6] = {0, 0, 0, 0, 0, 0};
-	struct slim_msg_txn txn;
+	struct slim_msg_txn txn = {};
 	u8 wbuf[10] = {0};
 	u8 rbuf[10] = {0};
 	int ret;
@@ -1215,6 +1216,8 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 	if (ctrl->a52_sync_txn && memcmp(rbuf, ea, sizeof(*ea)))
 		return -EPROTO;
 
+	if (ctrl->a52_sync_txn && rbuf[6] == SLIM_LA_MGR)
+		return -ENXIO;
 	*laddr = rbuf[6];
 
 	return ret;
@@ -1312,6 +1315,12 @@ static int qcom_slim_ngd_a52_power_down(struct qcom_slim_ngd_ctrl *ctrl,
 	WRITE_ONCE(ctrl->a52_power_acked, false);
 	ret = qcom_slim_qmi_power_request(ctrl, false);
 	dev_info(ctrl->dev, "P490 NGD_QMI power=off rc=%d\n", ret);
+	if (ret) {
+		/* Queues are drained, but the remote vote is uncertain. */
+		WRITE_ONCE(ctrl->a52_lost, true);
+		a52_ngd_bam_block_mmio();
+		a52_ngd_bam_quarantine(ctrl->a52_bam);
+	}
 	ctrl->state = QCOM_SLIM_NGD_CTRL_ASLEEP;
 	return ret;
 }
@@ -1353,10 +1362,19 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 		dev_info(ctrl->dev, "P490 NGD_HWVER=0x%x\n", ctrl->ver);
 	/* Version info in 16 MSbits */
 	ctrl->ver >>= 16;
+	/* TG uses a different instance offset for revision zero. */
+	if (ctrl->a52_legacy && !ctrl->ver) {
+		WRITE_ONCE(ctrl->a52_power_acked, false);
+		ret = qcom_slim_qmi_power_request(ctrl, false);
+		dev_err(ctrl->dev, "P490 NGD_HWVER unsupported_zero poweroff_rc=%d\n", ret);
+		return -ENODEV;
+	}
 
 	laddr = readl_relaxed(ngd->base + NGD_STATUS);
 	if (ctrl->a52_legacy) {
 		/* The NGD QMI client is the sole power owner. */
+		if (READ_ONCE(ctrl->a52_lost))
+			return -EHOSTDOWN;
 		ret = a52_ngd_bam_prepare(ctrl->dev, laddr, &ctrl->a52_bam);
 		if (READ_ONCE(ctrl->a52_lost))
 			return -EHOSTDOWN;
@@ -1364,7 +1382,8 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 			goto a52_fail;
 		reinit_completion(&ctrl->reconf);
 	}
-	if (laddr & NGD_LADDR) {
+	/* Initial A52 bring-up must prove capability exchange, not just LADDR. */
+	if ((laddr & NGD_LADDR) && (!ctrl->a52_legacy || ctrl->a52_registered)) {
 		/*
 		 * external MDM restart case where ADSP itself was active framer
 		 * For example, modem restarted when playback was active
@@ -1411,6 +1430,7 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	return 0;
 a52_fail:
 	dev_err(ctrl->dev, "P490 NGD_POWER_UP rc=%d\n", ret);
+	/* A failed first bring-up is terminal for T1; no blind retry. */
 	qcom_slim_ngd_a52_power_down(ctrl, true);
 	return ret;
 }
@@ -1517,6 +1537,7 @@ static void qcom_slim_ngd_a52_quarantine(struct qcom_slim_ngd_ctrl *ctrl)
 	if (xchg(&ctrl->a52_lost, true))
 		return;
 	WRITE_ONCE(ctrl->a52_power_acked, false);
+	a52_ngd_bam_block_mmio();
 	spin_lock_irqsave(&ctrl->rx_buf_lock, flags);
 	ctrl->rx_running = false;
 	spin_unlock_irqrestore(&ctrl->rx_buf_lock, flags);
@@ -1571,6 +1592,8 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 			ret = pm_runtime_resume(ctrl->ctrl.dev);
 		if (ret < 0) {
 			dev_err(ctrl->dev, "NGD resume failed: %d\n", ret);
+			if (ctrl->a52_legacy)
+				qcom_slim_ngd_a52_quarantine(ctrl);
 			return ret;
 		}
 		if (!ctrl->a52_legacy) {
@@ -1578,14 +1601,19 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 			pm_runtime_put(ctrl->dev);
 		}
 
+		if (ctrl->a52_legacy && READ_ONCE(ctrl->a52_lost))
+			return -EHOSTDOWN;
 		ret = slim_register_controller(&ctrl->ctrl);
 		if (ret) {
 			dev_err(ctrl->dev, "error adding slim controller\n");
+			if (ctrl->a52_legacy)
+				qcom_slim_ngd_a52_quarantine(ctrl);
 			return ret;
 		}
 
 		if (ctrl->a52_legacy) {
 			ctrl->a52_registered = true;
+			dev_info(ctrl->dev, "P490 NGD_TRANSPORT_REGISTER rc=0\n");
 			pm_runtime_mark_last_busy(ctrl->ctrl.dev);
 			pm_runtime_put_autosuspend(ctrl->ctrl.dev);
 		}
