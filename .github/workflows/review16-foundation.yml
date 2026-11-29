@@ -1,0 +1,63 @@
+name: Review16 foundation compile check (NOT T1, NO FLASH)
+on:
+  push:
+    branches:
+      - review/p489-stor1-sdcardfs
+      - review/p490-bta1-slimbus-a2dp
+    paths:
+      - '.github/workflows/review16-foundation.yml'
+      - 'drivers/slimbus/**'
+      - 'drivers/dma/qcom/bam_dma.c'
+      - 'fs/**'
+      - 'include/linux/**'
+      - 'ipc/mqueue.c'
+      - 'security/inode.c'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: review16-foundation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compile:
+    if: github.ref_name == 'review/p489-stor1-sdcardfs' || github.ref_name == 'review/p490-bta1-slimbus-a2dp'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prove scope and unchanged config
+        run: |
+          set -Eeuo pipefail
+          git merge-base --is-ancestor verified/perf1-zram HEAD
+          git diff --exit-code 77c8f25016d13c4244f4cce16e16a7491089f7de HEAD -- ci/build.config ci/build-manifest.json arch/arm64/configs/gki_defconfig drivers/ufs drivers/scsi/ufs drivers/iommu drivers/firmware drivers/soc/qcom/p472_tg_audio fs/fuse arch/arm64/boot/dts
+          test ! -e fs/sdcardfs
+          grep -Fx '# CONFIG_SLIMBUS is not set' ci/build.config
+          grep -Fx '# CONFIG_QCOM_BAM_DMA is not set' ci/build.config
+          echo "Source $GITHUB_SHA; foundation only, no T1, no boot packaging" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install build tools and reproduce pinned config
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y clang lld llvm binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+          mkdir -p out
+          cp ci/build.config out/.config
+          make O="$PWD/out" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 olddefconfig
+          cmp ci/build.config out/.config
+      - name: Compile only modified source objects (no boot image)
+        run: |
+          set -Eeuo pipefail
+          if [[ "$GITHUB_REF_NAME" == review/p490-bta1-slimbus-a2dp ]]; then
+            targets=(drivers/dma/qcom/bam_dma.o drivers/slimbus/qcom-ngd-ctrl.o)
+          else
+            targets=(fs/namei.o fs/namespace.o fs/pnode.o fs/attr.o fs/open.o fs/exec.o fs/inode.o fs/xattr.o fs/utimes.o fs/coredump.o fs/notify/inotify/inotify_user.o fs/notify/fanotify/fanotify_user.o ipc/mqueue.o security/inode.o)
+          fi
+          make O="$PWD/out" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 -j2 "${targets[@]}"
+          for target in "${targets[@]}"; do
+            test -s "out/$target"
+            sha256sum "out/$target" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo 'Object compile PASS only; not a kernel build or flash candidate.' >> "$GITHUB_STEP_SUMMARY"
