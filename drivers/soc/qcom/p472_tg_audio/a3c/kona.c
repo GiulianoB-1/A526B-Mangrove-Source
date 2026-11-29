@@ -8276,6 +8276,27 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	 */
 	card->disable_route_checks = false;
 	ret = devm_snd_soc_register_card(&pdev->dev, card);
+#if IS_ENABLED(CONFIG_SND_SOC_TAS256x)
+	/* ASoC bind failure has already cleaned card resources. Retry once,
+	 * only after TAS itself reported failure, with QUIN removed. */
+	if (ret && !a52_p487_tas_ready()) {
+		int i, kept = 0, before = card->num_links;
+		for (i = 0; i < before; i++) {
+			struct snd_soc_dai_link *link = &card->dai_link[i];
+			if (link->id == MSM_BACKEND_DAI_QUINARY_MI2S_RX ||
+			    link->id == MSM_BACKEND_DAI_QUINARY_MI2S_TX) {
+				p480_skipped++;
+				continue;
+			}
+			card->dai_link[kept++] = *link;
+		}
+		if (kept != before) {
+			card->num_links = kept;
+			dev_warn(card->dev, "P487 TAS_PROBE_FAILED retry card without QUIN rc=%d\n", ret);
+			ret = devm_snd_soc_register_card(&pdev->dev, card);
+		}
+	}
+#endif
 	dev_info(&pdev->dev,
 		"P480 A3c CARD register rc=%d name=%s links=%d skipped=%d\n",
 		ret, card->name, card->num_links, p480_skipped);

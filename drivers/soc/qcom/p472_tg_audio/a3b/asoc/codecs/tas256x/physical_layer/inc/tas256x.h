@@ -621,6 +621,8 @@ struct tas256x_priv {
 	bool p487_calib_failed;
 	bool p487_playback_authorized;
 	bool p487_dapm_active;
+	bool p487_requested_switch[2];
+	bool p487_requested_receiver[2];
 	int mn_power_state;
 	bool mb_irq_eable;
 	int mn_sampling_rate;

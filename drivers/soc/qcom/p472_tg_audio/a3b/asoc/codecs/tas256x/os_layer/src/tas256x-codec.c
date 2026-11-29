@@ -71,10 +71,10 @@ static unsigned int tas256x_codec_read(struct snd_soc_component *codec,
 
 	switch (reg) {
 	case TAS256X_LEFT_SWITCH:
-		value = p_tas256x->devs[0]->spk_control;
+		value = READ_ONCE(p_tas256x->p487_requested_switch[0]);
 		break;
 	case TAS256X_RIGHT_SWITCH:
-		value = p_tas256x->devs[1]->spk_control;
+		value = READ_ONCE(p_tas256x->p487_requested_switch[1]);
 		break;
 	case RX_SCFG_LEFT:
 		value = p_tas256x->devs[0]->rx_cfg;
@@ -108,14 +108,10 @@ static int tas256x_codec_write(struct snd_soc_component *codec,
 
 	switch (reg) {
 	case TAS256X_LEFT_SWITCH:
-		if (READ_ONCE(p_tas256x->p487_playback_authorized) && value != p_tas256x->devs[0]->spk_control)
-			return -EBUSY;
-		p_tas256x->devs[0]->spk_control = value;
+		WRITE_ONCE(p_tas256x->p487_requested_switch[0], !!value);
 		break;
 	case TAS256X_RIGHT_SWITCH:
-		if (READ_ONCE(p_tas256x->p487_playback_authorized) && value != p_tas256x->devs[1]->spk_control)
-			return -EBUSY;
-		p_tas256x->devs[1]->spk_control = value;
+		WRITE_ONCE(p_tas256x->p487_requested_switch[1], !!value);
 		break;
 	case RX_SCFG_LEFT:
 		ret = tas256x_update_rx_cfg(p_tas256x, value,
@@ -179,6 +175,9 @@ static int p487_stop_all(struct tas256x_priv *tas)
 	tas->p487_playback_authorized = false;
 	cancel_delayed_work(&tas->init_work);
 	tas->enable_irq(tas, false);
+	/* Work takes codec_lock, so cancel without waiting under that lock. */
+	cancel_delayed_work(&tas->irq_work);
+	cancel_delayed_work(&tas->dc_work);
 	for (i = 0; i < tas->mn_channels; i++) {
 		int err = tas256x_set_power_shutdown(tas, i + 1);
 		if (!rc && err)
@@ -585,9 +584,22 @@ static int tas256x_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 		goto out;
 	}
 
+	if (tas->p487_playback_authorized || tas->mb_power_up) {
+		rc = p487_stop_all(tas);
+		if (rc)
+			goto fail;
+	}
 	tas->p487_playback_authorized = false;
 	tas->p487_calib_failed = false;
 	for (i = 0; i < tas->mn_channels; i++) {
+		bool requested = READ_ONCE(tas->p487_requested_receiver[i]);
+
+		tas->devs[i]->spk_control = READ_ONCE(tas->p487_requested_switch[i]);
+		if (requested != !!tas->devs[i]->receiver_enable) {
+			rc = tas256x_enable_receiver_mode(tas, requested, i + 1);
+			if (rc)
+				goto fail;
+		}
 		if (tas->devs[i]->spk_control) {
 			ch |= BIT(i);
 			receiver &= !!tas->devs[i]->receiver_enable;
@@ -598,7 +610,7 @@ static int tas256x_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 		goto fail;
 	}
 	/* A successful receiver sequence is required on every selected channel. */
-	tas->algo_bypass = receiver && tas->algo_bypass;
+	tas->algo_bypass = receiver;
 	if (!tas->algo_bypass) {
 		iv_started = a52_tas_iv_port_started();
 		pr_info("P487 TAS IV_PORT 0x1017 started=%d at_unmute\n", iv_started);
@@ -1276,6 +1288,7 @@ void tas256x_config_info_remove(void *pContext)
 }
 #endif
 
+extern void a52_p487_tas_component_failed(void);
 static int tas256x_codec_probe(struct snd_soc_component *codec)
 {
 	int ret, i;
@@ -1332,7 +1345,7 @@ static int tas256x_codec_probe(struct snd_soc_component *codec)
 	if (ret < 0) {
 		pr_err("%s: add_codec_controls failed, err %d\n",
 			__func__, ret);
-		return ret;
+		goto failed;
 	}
 
 	for (i = 0; i < p_tas256x->mn_channels; i++) {
@@ -1344,9 +1357,17 @@ static int tas256x_codec_probe(struct snd_soc_component *codec)
 
 	/* Generic Probe: propagate real failure. */
 	if (ret)
-		return ret;
+		goto failed;
 	ret = tas256x_probe(p_tas256x);
 	dev_info(plat_data->dev, "P487 TAS COMPONENT_PROBE rc=%d\n", ret);
+	if (!ret)
+		return 0;
+failed:
+	a52_p487_tas_component_failed();
+	mutex_lock(&p_tas256x->codec_lock);
+	p487_stop_all(p_tas256x);
+	mutex_unlock(&p_tas256x->codec_lock);
+	dev_err(plat_data->dev, "P487 TAS COMPONENT_FAILED rc=%d\n", ret);
 	return ret;
 }
 

@@ -58,6 +58,10 @@ static dc_detection_data_t s_dc_detect;
 /* Review 6: real I2C-only probe, never expose playback in this image. */
 static bool p487_tas_enabled = true;
 static bool p487_tas_component_ready;
+void a52_p487_tas_component_failed(void)
+{
+	WRITE_ONCE(p487_tas_component_ready, false);
+}
 bool a52_p487_tas_ready(void)
 {
 	return READ_ONCE(p487_tas_component_ready);
@@ -555,7 +559,7 @@ static int tas256x_enum_get(struct snd_kcontrol *kcontrol,
 		else if (strnstr(ucontrol->id.name, "RECEIVER ENABLE",
 			MAX_STRING))
 			ucontrol->value.integer.value[0] =
-				p_tas256x->devs[0]->receiver_enable;
+				READ_ONCE(p_tas256x->p487_requested_receiver[0]);
 		else
 			dev_err(plat_data->dev, "Invalid control %s\n",
 				ucontrol->id.name);
@@ -583,7 +587,7 @@ static int tas256x_enum_get(struct snd_kcontrol *kcontrol,
 		else if (strnstr(ucontrol->id.name, "RECEIVER ENABLE",
 			MAX_STRING))
 			ucontrol->value.integer.value[0] =
-				p_tas256x->devs[1]->receiver_enable;
+				READ_ONCE(p_tas256x->p487_requested_receiver[1]);
 		else
 			dev_err(plat_data->dev, "Invalid control %s\n",
 				ucontrol->id.name);
@@ -616,10 +620,16 @@ static int tas256x_enum_put(struct snd_kcontrol *kcontrol,
 	}
 	plat_data = (struct linux_platform *) p_tas256x->platform_data;
 	mutex_lock(&p_tas256x->codec_lock);
-	if (strstr(ucontrol->id.name, "RECEIVER ENABLE") &&
-	    p_tas256x->p487_playback_authorized) {
+	if (strstr(ucontrol->id.name, "RECEIVER ENABLE")) {
+		int ch = strstr(ucontrol->id.name, "LEFT") ? 0 : 1;
+		bool enable = !!ucontrol->value.integer.value[0];
+		int changed = p_tas256x->p487_requested_receiver[ch] != enable;
+
+		/* Store requested mixer state; apply the TG hardware sequence only
+		 * at the next protected unmute, with both amplifiers shut down. */
+		p_tas256x->p487_requested_receiver[ch] = enable;
 		mutex_unlock(&p_tas256x->codec_lock);
-		return -EBUSY;
+		return changed;
 	}
 
 	/* 24-09-20 Added Braces to Support Multplie lines in if else loop */
@@ -987,7 +997,8 @@ void tas256x_enable_irq(struct tas256x_priv *p_tas256x, bool enable)
 	int i;
 
 	mutex_lock(&plat->irq_lock);
-	if (plat->stopping || p_tas256x->mb_irq_eable == enable)
+	if (plat->stopping || (enable && !READ_ONCE(p_tas256x->p487_playback_authorized)) ||
+	    p_tas256x->mb_irq_eable == enable)
 		goto out;
 	for (i = 0; i < p_tas256x->mn_channels; i++) {
 		if (!plat->irq_requested[i])
@@ -1013,7 +1024,8 @@ static void irq_work_routine(struct work_struct *work)
 #if IS_ENABLED(CONFIG_TAS256X_CODEC)
 	mutex_lock(&p_tas256x->codec_lock);
 #endif
-	if (READ_ONCE(plat_data->stopping) || plat_data->mb_runtime_suspend) {
+	if (READ_ONCE(plat_data->stopping) || plat_data->mb_runtime_suspend ||
+	    !p_tas256x->p487_playback_authorized) {
 		pr_info("%s, Runtime Suspended\n", __func__);
 		goto end;
 	}
@@ -1054,7 +1066,8 @@ static irqreturn_t tas256x_irq_handler(int irq, void *dev_id)
 
 	plat_data = (struct linux_platform *) p_tas256x->platform_data;
 	/* get IRQ status after 100 ms */
-	if (READ_ONCE(plat_data->stopping) || !READ_ONCE(plat_data->probe_ready))
+	if (READ_ONCE(plat_data->stopping) || !READ_ONCE(plat_data->probe_ready) ||
+	    !READ_ONCE(p_tas256x->p487_playback_authorized))
 		return IRQ_HANDLED;
 	schedule_delayed_work(&p_tas256x->irq_work, msecs_to_jiffies(100));
 	return IRQ_HANDLED;
@@ -1239,6 +1252,7 @@ static int tas256x_parse_dt(struct device *dev,
 		if (p_tas256x->devs[i]->mn_addr != (i ? 0x4c : 0x4d))
 			return -EINVAL;
 		p_tas256x->devs[i]->spk_control = 1;
+		p_tas256x->p487_requested_switch[i] = true;
 	}
 
 	if (rc)
