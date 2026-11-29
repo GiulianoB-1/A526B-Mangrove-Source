@@ -64,7 +64,7 @@ jobs:
           mkdir -p out_probe
           cp ci/build.config out_probe/.config
           if [[ "$GITHUB_REF_NAME" == review/p490-bta1-slimbus-a2dp ]]; then
-            symbols=(SLIMBUS SLIM_QCOM_NGD_CTRL QCOM_BAM_DMA)
+            symbols=(SLIMBUS SLIM_QCOM_NGD_CTRL QCOM_BAM_DMA A52_NGD_LEGACY)
           else
             symbols=(POSIX_MQUEUE FANOTIFY)
           fi
@@ -79,12 +79,15 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           scripts/diffconfig ci/build.config out_probe/.config >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_REF_NAME" == review/p490-bta1-slimbus-a2dp ]]; then
+            grep -Fx 'CONFIG_OF_DYNAMIC=y' out_probe/.config
+          fi
           cmp ci/build.config out/.config
       - name: Compile previously disabled objects (no image)
         run: |
           set -Eeuo pipefail
           if [[ "$GITHUB_REF_NAME" == review/p490-bta1-slimbus-a2dp ]]; then
-            targets=(drivers/dma/qcom/bam_dma.o drivers/slimbus/qcom-ngd-ctrl.o)
+            targets=(drivers/dma/qcom/bam_dma.o drivers/slimbus/qcom-ngd-ctrl.o drivers/slimbus/a52-ngd-legacy.o)
           else
             targets=(fs/notify/fanotify/fanotify_user.o ipc/mqueue.o)
           fi
