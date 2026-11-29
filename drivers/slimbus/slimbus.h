@@ -134,6 +134,9 @@ struct slim_msg_txn {
 	u8			la;
 	struct slim_val_inf	*msg;
 	struct	completion	*comp;
+	/* A52 synchronous response contract, protected by txn_lock. */
+	u8 a52_reply_len;
+	int a52_reply_status;
 };
 
 /* Frequently used message transaction structures */
@@ -398,6 +401,8 @@ struct slim_stream_runtime {
  *	slot-collision.
  */
 struct slim_controller {
+	bool a52_sync_txn;
+	bool a52_txn_ready;
 	struct device		*dev;
 	unsigned int		id;
 	char			name[SLIMBUS_NAME_SIZE];

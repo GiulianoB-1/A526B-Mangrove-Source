@@ -159,6 +159,7 @@ struct qcom_slim_ngd_ctrl {
 	struct workqueue_struct *mwq;
 	spinlock_t tx_buf_lock;
 	spinlock_t rx_buf_lock;
+	struct mutex a52_tx_lock;
 	bool rx_running;
 	bool a52_legacy;
 	bool a52_power_acked;
@@ -591,6 +592,12 @@ static int qcom_slim_ngd_tx_msg_post(struct qcom_slim_ngd_ctrl *ctrl,
 	desc->desc->callback = qcom_slim_ngd_tx_msg_dma_cb;
 	desc->desc->callback_param = desc;
 	desc->desc->cookie = dmaengine_submit(desc->desc);
+	if (dma_submit_error(desc->desc->cookie)) {
+		int ret = desc->desc->cookie;
+
+		spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
+		return ret;
+	}
 	dma_async_issue_pending(ctrl->dma_tx_channel);
 	spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
 
@@ -604,6 +611,8 @@ static void qcom_slim_ngd_rx(struct qcom_slim_ngd_ctrl *ctrl, u8 *buf)
 	mt = SLIM_HEADER_GET_MT(buf[0]);
 	len = SLIM_HEADER_GET_RL(buf[0]);
 	mc = SLIM_HEADER_GET_MC(buf[1]);
+	if (ctrl->a52_legacy && (len < 4 || len > SLIM_MSGQ_BUF_LEN))
+		return;
 
 	if (mc == SLIM_USR_MC_MASTER_CAPABILITY &&
 		mt == SLIM_MSG_MT_SRC_REFERRED_USER)
@@ -810,6 +819,79 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 	return IRQ_HANDLED;
 }
 
+/* A52 T1 needs only real capability, elemental and address messages.
+ * Translate connected-port commands only after their ACK protocol is audited.
+ * No false success for unsupported stream transactions.
+ */
+static int qcom_slim_ngd_a52_xfer(struct qcom_slim_ngd_ctrl *ctrl,
+				 struct slim_msg_txn *txn)
+{
+	DECLARE_COMPLETION_ONSTACK(sent);
+	u8 packet[SLIM_MSGQ_BUF_LEN] = {};
+	u32 header, *pbuf;
+	unsigned long flags;
+	unsigned int pos = 3, bytes = 0, idx;
+	int ret;
+
+	if (txn->dt != SLIM_MSG_DEST_LOGICALADDR)
+		return -EOPNOTSUPP;
+	if (txn->mt == SLIM_MSG_MT_CORE &&
+	    (txn->mc == SLIM_MSG_MC_CONNECT_SOURCE ||
+	     txn->mc == SLIM_MSG_MC_CONNECT_SINK ||
+	     txn->mc == SLIM_MSG_MC_DISCONNECT_PORT ||
+	     (txn->mc >= SLIM_MSG_MC_BEGIN_RECONFIGURATION &&
+	      txn->mc <= SLIM_MSG_MC_RECONFIGURE_NOW)))
+		return -EOPNOTSUPP;
+	if (txn->rl < 4 || txn->rl > sizeof(packet))
+		return -EINVAL;
+	header = SLIM_MSG_ASM_FIRST_WORD(txn->rl - 1, txn->mt,
+					txn->mc, 0, txn->la);
+	packet[0] = header;
+	packet[1] = header >> 8;
+	packet[2] = header >> 16;
+	if (slim_tid_txn(txn->mt, txn->mc))
+		packet[pos++] = txn->tid;
+	if (slim_ec_txn(txn->mt, txn->mc)) {
+		packet[pos++] = txn->ec;
+		packet[pos++] = txn->ec >> 8;
+	}
+	if (txn->msg && txn->msg->wbuf)
+		bytes = txn->msg->num_bytes;
+	if (pos + bytes > sizeof(packet) || pos + bytes != txn->rl - 1)
+		return -EINVAL;
+	if (bytes)
+		memcpy(packet + pos, txn->msg->wbuf, bytes);
+	mutex_lock(&ctrl->a52_tx_lock);
+	if (!READ_ONCE(ctrl->a52_power_acked) || !ctrl->dma_tx_channel ||
+	    !ctrl->tx_base) {
+		ret = -EHOSTDOWN;
+		goto out;
+	}
+	pbuf = qcom_slim_ngd_tx_msg_get(ctrl, txn->rl, &sent);
+	if (!pbuf) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	idx = ((void *)pbuf - ctrl->tx_base) / SLIM_MSGQ_BUF_LEN;
+	memcpy(pbuf, packet, sizeof(packet));
+	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl - 1);
+	if (ret) {
+		spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
+		ctrl->txdesc[idx].comp = NULL;
+		ctrl->tx_tail = idx; /* serialized producer, never submitted */
+		spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
+	} else if (!wait_for_completion_timeout(&sent, HZ)) {
+		spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
+		if (ctrl->txdesc[idx].comp == &sent)
+			ctrl->txdesc[idx].comp = NULL;
+		spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
+		ret = -ETIMEDOUT;
+	}
+out:
+	mutex_unlock(&ctrl->a52_tx_lock);
+	return ret;
+}
+
 static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 				  struct slim_msg_txn *txn)
 {
@@ -823,6 +905,9 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	u8 *puc;
 	u8 la = txn->la;
 	bool usr_msg = false;
+
+	if (ctrl->a52_legacy)
+		return qcom_slim_ngd_a52_xfer(ctrl, txn);
 
 	if (txn->mt == SLIM_MSG_MT_CORE &&
 		(txn->mc >= SLIM_MSG_MC_BEGIN_RECONFIGURATION &&
@@ -955,6 +1040,27 @@ static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
 	DECLARE_COMPLETION_ONSTACK(done);
 	int ret, timeout;
 
+	if (ctrl->a52_sync_txn) {
+		ret = pm_runtime_get_sync(ctrl->dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(ctrl->dev);
+			slim_free_txn_tid(ctrl, txn);
+			return ret;
+		}
+		txn->comp = &done;
+		txn->a52_reply_status = -ETIMEDOUT;
+		ret = qcom_slim_ngd_xfer_msg(ctrl, txn);
+		if (!ret && wait_for_completion_timeout(&done, HZ))
+			ret = txn->a52_reply_status;
+		else if (!ret)
+			ret = -ETIMEDOUT;
+		slim_free_txn_tid(ctrl, txn);
+		txn->comp = NULL;
+		pm_runtime_mark_last_busy(ctrl->dev);
+		pm_runtime_put_autosuspend(ctrl->dev);
+		return ret;
+	}
+
 	pm_runtime_get_sync(ctrl->dev);
 
 	txn->comp = &done;
@@ -982,6 +1088,8 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	struct slim_msg_txn txn = {0,};
 	int i, ret;
 
+	if (ctrl->a52_sync_txn)
+		return -EOPNOTSUPP; /* T2 stream/ACK protocol is not enabled in T1. */
 	txn.mt = SLIM_MSG_MT_DEST_REFERRED_USER;
 	txn.dt = SLIM_MSG_DEST_LOGICALADDR;
 	txn.la = SLIM_LA_MGR;
@@ -1078,6 +1186,7 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 	txn.rl = 11;
 	txn.msg = &msg;
 	txn.msg->num_bytes = 7;
+	txn.a52_reply_len = 7;
 	txn.msg->wbuf = wbuf;
 	txn.msg->rbuf = rbuf;
 
@@ -1096,6 +1205,8 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 
 	if (!memcmp(rbuf, failed_ea, 6))
 		return -ENXIO;
+	if (ctrl->a52_sync_txn && memcmp(rbuf, ea, sizeof(*ea)))
+		return -EPROTO;
 
 	*laddr = rbuf[6];
 
@@ -1309,7 +1420,7 @@ static void qcom_slim_ngd_notify_slaves(struct qcom_slim_ngd_ctrl *ctrl)
 static void qcom_slim_ngd_master_worker(struct work_struct *work)
 {
 	struct qcom_slim_ngd_ctrl *ctrl;
-	struct slim_msg_txn txn;
+	struct slim_msg_txn txn = {};
 	struct slim_val_inf msg = {0};
 	int retries = 0;
 	u8 wbuf[8];
@@ -1638,6 +1749,8 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 
 	spin_lock_init(&ctrl->tx_buf_lock);
 	spin_lock_init(&ctrl->rx_buf_lock);
+	mutex_init(&ctrl->a52_tx_lock);
+	ctrl->ctrl.a52_sync_txn = ctrl->a52_legacy;
 	init_completion(&ctrl->reconf);
 	init_completion(&ctrl->qmi.qmi_comp);
 

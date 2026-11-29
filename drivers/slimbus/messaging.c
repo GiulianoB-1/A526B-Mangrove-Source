@@ -27,6 +27,28 @@ void slim_msg_response(struct slim_controller *ctrl, u8 *reply, u8 tid, u8 len)
 	struct slim_val_inf *msg;
 	unsigned long flags;
 
+	/* A52 transactions are synchronous, and the submitter owns the PM vote.
+	 * Keep lookup, copy, removal and completion under the same lock as cancel.
+	 */
+	if (ctrl->a52_sync_txn) {
+		if (!READ_ONCE(ctrl->a52_txn_ready))
+			return;
+		spin_lock_irqsave(&ctrl->txn_lock, flags);
+		txn = idr_find(&ctrl->tid_idr, tid);
+		if (txn && txn->comp) {
+			msg = txn->msg;
+			if (!msg || !msg->rbuf || len != txn->a52_reply_len)
+				txn->a52_reply_status = -EPROTO;
+			else {
+				memcpy(msg->rbuf, reply, len);
+				txn->a52_reply_status = 0;
+			}
+			idr_remove(&ctrl->tid_idr, tid);
+			complete(txn->comp);
+		}
+		spin_unlock_irqrestore(&ctrl->txn_lock, flags);
+		return;
+	}
 	spin_lock_irqsave(&ctrl->txn_lock, flags);
 	txn = idr_find(&ctrl->tid_idr, tid);
 	spin_unlock_irqrestore(&ctrl->txn_lock, flags);
@@ -89,7 +111,9 @@ void slim_free_txn_tid(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 	unsigned long flags;
 
 	spin_lock_irqsave(&ctrl->txn_lock, flags);
-	idr_remove(&ctrl->tid_idr, txn->tid);
+	if (!ctrl->a52_sync_txn ||
+	    idr_find(&ctrl->tid_idr, txn->tid) == txn)
+		idr_remove(&ctrl->tid_idr, txn->tid);
 	spin_unlock_irqrestore(&ctrl->txn_lock, flags);
 }
 EXPORT_SYMBOL_GPL(slim_free_txn_tid);
@@ -107,11 +131,56 @@ EXPORT_SYMBOL_GPL(slim_free_txn_tid);
  * Return: -ETIMEDOUT: If transmission of this message timed out
  *	(e.g. due to bus lines not being clocked or driven by controller)
  */
+/* A52 has no asynchronous callers in the T1 contract. */
+static int slim_a52_transfer(struct slim_controller *ctrl,
+			     struct slim_msg_txn *txn)
+{
+	DECLARE_COMPLETION_ONSTACK(done);
+	bool need_tid = slim_tid_txn(txn->mt, txn->mc);
+	int ret;
+
+	if (!READ_ONCE(ctrl->a52_txn_ready))
+		return -EHOSTDOWN;
+	if (need_tid && (!txn->msg || !txn->msg->rbuf || txn->msg->comp))
+		return -EOPNOTSUPP;
+	ret = pm_runtime_get_sync(ctrl->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(ctrl->dev);
+		return ret;
+	}
+	txn->tid = 0;
+	if (need_tid) {
+		txn->comp = &done;
+		txn->a52_reply_len = txn->msg->num_bytes;
+		txn->a52_reply_status = -ETIMEDOUT;
+		ret = slim_alloc_txn_tid(ctrl, txn);
+		if (ret)
+			goto out;
+	}
+	ret = ctrl->xfer_msg(ctrl, txn);
+	if (need_tid) {
+		if (!ret && wait_for_completion_timeout(&done, HZ))
+			ret = txn->a52_reply_status;
+		else if (!ret)
+			ret = -ETIMEDOUT;
+		/* Also synchronizes against a concurrent RX response. */
+		slim_free_txn_tid(ctrl, txn);
+		txn->comp = NULL;
+	}
+out:
+	pm_runtime_mark_last_busy(ctrl->dev);
+	pm_runtime_put_autosuspend(ctrl->dev);
+	return ret;
+}
+
 int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 {
 	DECLARE_COMPLETION_ONSTACK(done);
 	bool need_tid = false, clk_pause_msg = false;
 	int ret, timeout;
+
+	if (ctrl->a52_sync_txn)
+		return slim_a52_transfer(ctrl, txn);
 
 	/*
 	 * do not vote for runtime-PM if the transactions are part of clock

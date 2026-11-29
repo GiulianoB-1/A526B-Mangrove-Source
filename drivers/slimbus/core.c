@@ -269,6 +269,8 @@ int slim_register_controller(struct slim_controller *ctrl)
 	mutex_init(&ctrl->sched.m_reconf);
 	init_completion(&ctrl->sched.pause_comp);
 	spin_lock_init(&ctrl->txn_lock);
+	if (ctrl->a52_sync_txn)
+		WRITE_ONCE(ctrl->a52_txn_ready, true);
 
 	dev_dbg(ctrl->dev, "Bus [%s] registered:dev:%p\n",
 		ctrl->name, ctrl->dev);
@@ -301,6 +303,8 @@ int slim_unregister_controller(struct slim_controller *ctrl)
 {
 	/* Remove all clients */
 	device_for_each_child(ctrl->dev, NULL, slim_ctrl_remove_device);
+	if (ctrl->a52_sync_txn)
+		WRITE_ONCE(ctrl->a52_txn_ready, false);
 	ida_simple_remove(&ctrl_ida, ctrl->id);
 
 	return 0;
