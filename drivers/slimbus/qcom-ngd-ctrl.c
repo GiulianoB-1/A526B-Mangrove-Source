@@ -18,6 +18,7 @@
 #include <linux/soc/qcom/qmi.h>
 #include <net/sock.h>
 #include "slimbus.h"
+#include "a52-ngd-legacy.h"
 
 /* NGD (Non-ported Generic Device) registers */
 #define	NGD_CFG			0x0
@@ -159,6 +160,11 @@ struct qcom_slim_ngd_ctrl {
 	spinlock_t tx_buf_lock;
 	spinlock_t rx_buf_lock;
 	bool rx_running;
+	bool a52_legacy;
+	bool a52_power_acked;
+	bool a52_irq_armed;
+	int a52_irq;
+	struct a52_ngd_bam *a52_bam;
 	enum qcom_slim_ngd_state state;
 	dma_addr_t rx_phys_base;
 	dma_addr_t tx_phys_base;
@@ -620,6 +626,8 @@ static void qcom_slim_ngd_rx_msgq_cb(void *args)
 
 	unsigned long flags;
 
+	if (!READ_ONCE(ctrl->rx_running))
+		return;
 	qcom_slim_ngd_rx(ctrl, (u8 *)desc->base);
 	/* Serialize requeue with teardown; no descriptor may be queued after stop. */
 	spin_lock_irqsave(&ctrl->rx_buf_lock, flags);
@@ -779,8 +787,17 @@ static int qcom_slim_ngd_init_dma(struct qcom_slim_ngd_ctrl *ctrl)
 static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 {
 	struct qcom_slim_ngd_ctrl *ctrl = d;
-	void __iomem *base = ctrl->ngd->base;
-	u32 stat = readl(base + NGD_INT_STAT);
+	void __iomem *base;
+	u32 stat;
+
+	/* IRQ may arrive before child creation or after remote power-down. */
+	if (!ctrl->ngd || (ctrl->a52_legacy &&
+	    !READ_ONCE(ctrl->a52_power_acked)))
+		return IRQ_NONE;
+	base = ctrl->ngd->base;
+	if (!base)
+		return IRQ_NONE;
+	stat = readl(base + NGD_INT_STAT);
 
 	if ((stat & NGD_INT_MSG_BUF_CONTE) ||
 		(stat & NGD_INT_MSG_TX_INVAL) || (stat & NGD_INT_DEV_ERR) ||
@@ -895,11 +912,26 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
 
 	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
-	if (ret)
+	if (ret) {
+		unsigned long flags;
+		int index = ((void *)pbuf - ctrl->tx_base) / SLIM_MSGQ_BUF_LEN;
+
+		spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
+		if (ctrl->txdesc[index].comp == &tx_sent)
+			ctrl->txdesc[index].comp = NULL;
+		spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
 		return ret;
+	}
 
 	timeout = wait_for_completion_timeout(&tx_sent, HZ);
 	if (!timeout) {
+		unsigned long flags;
+		int index = ((void *)pbuf - ctrl->tx_base) / SLIM_MSGQ_BUF_LEN;
+
+		spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
+		if (ctrl->txdesc[index].comp == &tx_sent)
+			ctrl->txdesc[index].comp = NULL;
+		spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
 		dev_err(sctrl->dev, "TX timed out:MC:0x%x,mt:0x%x", txn->mc,
 					txn->mt);
 		return -ETIMEDOUT;
@@ -1092,6 +1124,9 @@ static int qcom_slim_ngd_exit_dma(struct qcom_slim_ngd_ctrl *ctrl)
 		ctrl->dma_rx_channel = NULL;
 	}
 
+	/* RX no longer queues capability work; finish it before releasing TX. */
+	if (ctrl->a52_legacy && ctrl->mwq)
+		cancel_work_sync(&ctrl->m_work);
 	if (ctrl->dma_tx_channel) {
 		ret = dmaengine_terminate_sync(ctrl->dma_tx_channel);
 		if (ret)
@@ -1131,6 +1166,38 @@ static int qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 	return 0;
 }
 
+/* Only call after a confirmed QMI power-on. No MMIO after power-off. */
+static int qcom_slim_ngd_a52_power_down(struct qcom_slim_ngd_ctrl *ctrl,
+				     bool destroy_bam)
+{
+	u32 cfg;
+	int ret;
+
+	if (!ctrl->a52_power_acked)
+		return -EHOSTDOWN;
+	if (ctrl->a52_irq_armed) {
+		disable_irq(ctrl->a52_irq);
+		ctrl->a52_irq_armed = false;
+	}
+	writel_relaxed(0, ctrl->ngd->base + NGD_INT_EN);
+	cfg = readl_relaxed(ctrl->ngd->base + NGD_CFG);
+	cfg &= ~(NGD_CFG_RX_MSGQ_EN | NGD_CFG_TX_MSGQ_EN);
+	writel_relaxed(cfg, ctrl->ngd->base + NGD_CFG);
+	readl_relaxed(ctrl->ngd->base + NGD_CFG);
+	ret = qcom_slim_ngd_exit_dma(ctrl);
+	if (ret)
+		return ret; /* do not drop power with live DMA */
+	if (destroy_bam)
+		a52_ngd_bam_destroy(ctrl->dev, &ctrl->a52_bam);
+
+	/* A timeout makes remote power state unknown: no further MMIO. */
+	WRITE_ONCE(ctrl->a52_power_acked, false);
+	ret = qcom_slim_qmi_power_request(ctrl, false);
+	dev_info(ctrl->dev, "P490 NGD_QMI power=off rc=%d\n", ret);
+	ctrl->state = QCOM_SLIM_NGD_CTRL_ASLEEP;
+	return ret;
+}
+
 static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 {
 	enum qcom_slim_ngd_state cur_state = ctrl->state;
@@ -1147,6 +1214,8 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	if (ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP ||
 		ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN) {
 		ret = qcom_slim_qmi_power_request(ctrl, true);
+		if (ctrl->a52_legacy)
+			dev_info(ctrl->dev, "P490 NGD_QMI power=on rc=%d\n", ret);
 		if (ret) {
 			dev_err(ctrl->dev, "SLIM QMI power request failed:%d\n",
 					ret);
@@ -1154,11 +1223,22 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 		}
 	}
 
+	if (ctrl->a52_legacy)
+		WRITE_ONCE(ctrl->a52_power_acked, true);
 	ctrl->ver = readl_relaxed(ctrl->base);
+	if (ctrl->a52_legacy)
+		dev_info(ctrl->dev, "P490 NGD_HWVER=0x%x\n", ctrl->ver);
 	/* Version info in 16 MSbits */
 	ctrl->ver >>= 16;
 
 	laddr = readl_relaxed(ngd->base + NGD_STATUS);
+	if (ctrl->a52_legacy) {
+		/* The NGD QMI client is the sole power owner. */
+		ret = a52_ngd_bam_prepare(ctrl->dev, laddr, &ctrl->a52_bam);
+		if (ret)
+			goto a52_fail;
+		reinit_completion(&ctrl->reconf);
+	}
 	if (laddr & NGD_LADDR) {
 		/*
 		 * external MDM restart case where ADSP itself was active framer
@@ -1168,7 +1248,14 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 			dev_info(ctrl->dev, "Subsys restart: ADSP active framer\n");
 			return 0;
 		}
-		return qcom_slim_ngd_setup(ctrl);
+		ret = qcom_slim_ngd_setup(ctrl);
+		if (ret && ctrl->a52_legacy)
+			goto a52_fail;
+		if (!ret && ctrl->a52_legacy && !ctrl->a52_irq_armed) {
+			enable_irq(ctrl->a52_irq);
+			ctrl->a52_irq_armed = true;
+		}
+		return ret;
 	}
 
 	writel_relaxed(DEF_NGD_INT_MASK, ngd->base + NGD_INT_EN);
@@ -1177,16 +1264,30 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	writel_relaxed(rx_msgq|SLIM_RX_MSGQ_TIMEOUT_VAL,
 				ngd->base + NGD_RX_MSGQ_CFG);
 	ret = qcom_slim_ngd_setup(ctrl);
-	if (ret)
+	if (ret) {
+		if (ctrl->a52_legacy)
+			goto a52_fail;
 		return ret;
+	}
+	if (ctrl->a52_legacy && !ctrl->a52_irq_armed) {
+		enable_irq(ctrl->a52_irq);
+		ctrl->a52_irq_armed = true;
+	}
 
 	timeout = wait_for_completion_timeout(&ctrl->reconf, HZ);
 	if (!timeout) {
 		dev_err(ctrl->dev, "capability exchange timed-out\n");
-		return -ETIMEDOUT;
+		ret = -ETIMEDOUT;
+		if (ctrl->a52_legacy)
+			goto a52_fail;
+		return ret;
 	}
 
 	return 0;
+a52_fail:
+	dev_err(ctrl->dev, "P490 NGD_POWER_UP rc=%d\n", ret);
+	qcom_slim_ngd_a52_power_down(ctrl, true);
+	return ret;
 }
 
 static void qcom_slim_ngd_notify_slaves(struct qcom_slim_ngd_ctrl *ctrl)
@@ -1240,7 +1341,7 @@ capability_retry:
 			dev_err(ctrl->dev, "unexpected state:%d\n",
 						ctrl->state);
 
-		if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN)
+		if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN && !ctrl->a52_legacy)
 			qcom_slim_ngd_notify_slaves(ctrl);
 
 	} else if (ret == -EIO) {
@@ -1290,11 +1391,11 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 		}
 		/* controller state should be in sync with framework state */
 		complete(&ctrl->qmi.qmi_comp);
-		if (!pm_runtime_enabled(ctrl->dev) ||
-				!pm_runtime_suspended(ctrl->dev))
-			ret = qcom_slim_ngd_runtime_resume(ctrl->dev);
+		if (!pm_runtime_enabled(ctrl->ctrl.dev) ||
+				!pm_runtime_suspended(ctrl->ctrl.dev))
+			ret = qcom_slim_ngd_runtime_resume(ctrl->ctrl.dev);
 		else
-			ret = pm_runtime_resume(ctrl->dev);
+			ret = pm_runtime_resume(ctrl->ctrl.dev);
 		if (ret < 0) {
 			dev_err(ctrl->dev, "NGD resume failed: %d\n", ret);
 			return ret;
@@ -1422,14 +1523,24 @@ static int of_qcom_slim_ngd_register(struct device *parent,
 		}
 		ngd->id = id;
 		ngd->pdev->dev.parent = parent;
-		ngd->pdev->driver_override = QCOM_SLIM_NGD_DRV_NAME;
+		ngd->pdev->driver_override = kstrdup(QCOM_SLIM_NGD_DRV_NAME, GFP_KERNEL);
+		if (!ngd->pdev->driver_override) {
+			platform_device_put(ngd->pdev);
+			kfree(ngd);
+			of_node_put(node);
+			return -ENOMEM;
+		}
 		ngd->pdev->dev.of_node = node;
-		ctrl->ngd = ngd;
-
-		platform_device_add(ngd->pdev);
+		ngd->pdev->dev.fwnode = of_fwnode_handle(node);
 		ngd->base = ctrl->base + ngd->id * data->offset +
 					(ngd->id - 1) * data->size;
-
+		ctrl->ngd = ngd;
+		if (platform_device_add(ngd->pdev)) {
+			ctrl->ngd = NULL;
+			platform_device_put(ngd->pdev);
+			kfree(ngd);
+			return -ENODEV;
+		}
 		return 0;
 	}
 
@@ -1450,26 +1561,27 @@ static int qcom_slim_ngd_probe(struct platform_device *pdev)
 	pm_runtime_set_suspended(dev);
 	pm_runtime_enable(dev);
 	pm_runtime_get_noresume(dev);
-	ret = qcom_slim_ngd_qmi_svc_event_init(ctrl);
-	if (ret) {
-		dev_err(&pdev->dev, "QMI service registration failed:%d", ret);
-		return ret;
-	}
-
+	/* QMI can call back immediately: worker must exist first. */
 	INIT_WORK(&ctrl->m_work, qcom_slim_ngd_master_worker);
 	ctrl->mwq = create_singlethread_workqueue("ngd_master");
 	if (!ctrl->mwq) {
 		dev_err(&pdev->dev, "Failed to start master worker\n");
 		ret = -ENOMEM;
-		goto wq_err;
+		goto pm_err;
 	}
-
-	return 0;
-wq_err:
-	qcom_slim_ngd_qmi_svc_event_deinit(&ctrl->qmi);
-	if (ctrl->mwq)
+	ret = qcom_slim_ngd_qmi_svc_event_init(ctrl);
+	if (ret) {
+		dev_err(dev, "QMI service registration failed:%d", ret);
 		destroy_workqueue(ctrl->mwq);
-
+		ctrl->mwq = NULL;
+		goto pm_err;
+	}
+	if (ctrl->a52_legacy)
+		dev_info(dev, "P490 NGD_PROBE rc=0\n");
+	return 0;
+pm_err:
+	pm_runtime_put_noidle(dev);
+	pm_runtime_disable(dev);
 	return ret;
 }
 
@@ -1485,6 +1597,9 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	dev_set_drvdata(dev, ctrl);
+	ctrl->a52_legacy = of_property_read_bool(dev->of_node, "a52,legacy-ngd");
+	if (ctrl->a52_legacy && !IS_ENABLED(CONFIG_A52_NGD_LEGACY))
+		return -ENODEV;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	ctrl->base = devm_ioremap_resource(dev, res);
@@ -1504,6 +1619,10 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	if (ctrl->a52_legacy) {
+		ctrl->a52_irq = res->start;
+		disable_irq(ctrl->a52_irq);
+	}
 	ctrl->dev = dev;
 	ctrl->framer.rootfreq = SLIM_ROOT_FREQ >> 3;
 	ctrl->framer.superfreq =
@@ -1522,8 +1641,13 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	init_completion(&ctrl->reconf);
 	init_completion(&ctrl->qmi.qmi_comp);
 
-	platform_driver_register(&qcom_slim_ngd_driver);
-	return of_qcom_slim_ngd_register(dev, ctrl);
+	ret = platform_driver_register(&qcom_slim_ngd_driver);
+	if (ret)
+		return ret;
+	ret = of_qcom_slim_ngd_register(dev, ctrl);
+	if (ret)
+		platform_driver_unregister(&qcom_slim_ngd_driver);
+	return ret;
 }
 
 static int qcom_slim_ngd_ctrl_remove(struct platform_device *pdev)
@@ -1564,6 +1688,8 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
 	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev);
 	int ret = 0;
 
+	if (ctrl->a52_legacy)
+		return qcom_slim_ngd_a52_power_down(ctrl, false);
 	qcom_slim_ngd_exit_dma(ctrl);
 	if (!ctrl->qmi.handle)
 		return 0;
