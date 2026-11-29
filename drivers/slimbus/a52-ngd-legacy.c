@@ -16,6 +16,7 @@
 #include <linux/slab.h>
 #include <linux/bitops.h>
 #include "a52-ngd-legacy.h"
+#include <linux/dma/qcom-bam-a52.h>
 
 #define A52_NGD_ADDR	0x03ac0000
 #define A52_NGD_SIZE	0x2c000
@@ -547,4 +548,18 @@ void a52_ngd_bam_destroy(struct device *dev, struct a52_ngd_bam **state)
 	of_node_put(b->node);
 	kfree(b);
 	*state = NULL;
+}
+
+/* No DMA release or register writes after remote power is uncertain. */
+void a52_ngd_bam_quarantine(struct a52_ngd_bam *state)
+{
+	struct platform_device *pdev;
+
+	if (!state)
+		return;
+	pdev = of_find_device_by_node(state->node);
+	if (pdev) {
+		qcom_bam_a52_quarantine(&pdev->dev);
+		put_device(&pdev->dev);
+	}
 }

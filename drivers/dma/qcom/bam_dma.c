@@ -44,6 +44,7 @@
 
 #include "../dmaengine.h"
 #include "../virt-dma.h"
+#include <linux/dma/qcom-bam-a52.h>
 
 struct bam_desc_hw {
 	__le32 addr;		/* Buffer physical address */
@@ -393,6 +394,7 @@ struct bam_device {
 	/* A52 adapter supplies only the two hardware-validated EE1 pipes. */
 	u32 a52_allowed_pipes;
 	bool a52_restrict_pipes;
+	bool a52_quarantined;
 
 	const struct reg_offset_data *layout;
 
@@ -541,6 +543,8 @@ static int bam_alloc_chan(struct dma_chan *chan)
 	struct bam_chan *bchan = to_bam_chan(chan);
 	struct bam_device *bdev = bchan->bdev;
 
+	if (READ_ONCE(bdev->a52_quarantined))
+		return -EHOSTDOWN;
 	if (bdev->a52_restrict_pipes &&
 	    (bchan->id >= 31 || !(bdev->a52_allowed_pipes & BIT(bchan->id))))
 		return -EPERM;
@@ -568,6 +572,10 @@ static int bam_alloc_chan(struct dma_chan *chan)
 
 static int bam_pm_runtime_get_sync(struct device *dev)
 {
+	struct bam_device *bdev = dev_get_drvdata(dev);
+
+	if (bdev && READ_ONCE(bdev->a52_quarantined))
+		return -EHOSTDOWN;
 	if (pm_runtime_enabled(dev))
 		return pm_runtime_get_sync(dev);
 
@@ -753,8 +761,15 @@ static int bam_dma_terminate_all(struct dma_chan *chan)
 	unsigned long flag;
 	LIST_HEAD(head);
 
+	/* Never reset an uncertain remote pipe or free its live descriptors. */
+	if (READ_ONCE(bchan->bdev->a52_quarantined))
+		return -EHOSTDOWN;
 	/* remove all transactions, including active transaction */
 	spin_lock_irqsave(&bchan->vc.lock, flag);
+	if (READ_ONCE(bchan->bdev->a52_quarantined)) {
+		spin_unlock_irqrestore(&bchan->vc.lock, flag);
+		return -EHOSTDOWN;
+	}
 	/*
 	 * If we have transactions queued, then some might be committed to the
 	 * hardware in the desc fifo.  The only way to reset the desc fifo is
@@ -942,7 +957,8 @@ static irqreturn_t bam_dma_irq(int irq, void *data)
 	int ret;
 
 	/* A remote-powered controller may be inaccessible while idle. */
-	if (bdev->powered_remotely && !READ_ONCE(bdev->active_channels))
+	if (READ_ONCE(bdev->a52_quarantined) ||
+	    (bdev->powered_remotely && !READ_ONCE(bdev->active_channels)))
 		return IRQ_NONE;
 
 	srcs |= process_channel_irqs(bdev);
@@ -1066,7 +1082,7 @@ static void bam_start_dma(struct bam_chan *bchan)
 
 	lockdep_assert_held(&bchan->vc.lock);
 
-	if (!vd)
+	if (!vd || READ_ONCE(bdev->a52_quarantined))
 		return;
 
 	ret = bam_pm_runtime_get_sync(bdev->dev);
@@ -1159,6 +1175,8 @@ static void dma_tasklet(struct tasklet_struct *t)
 	unsigned long flags;
 	unsigned int i;
 
+	if (READ_ONCE(bdev->a52_quarantined))
+		return;
 	/* go through the channels and kick off transactions */
 	for (i = 0; i < bdev->num_channels; i++) {
 		bchan = &bdev->channels[i];
@@ -1215,7 +1233,7 @@ static struct dma_chan *bam_dma_xlate(struct of_phandle_args *dma_spec,
 		return NULL;
 
 	request = dma_spec->args[0];
-	if (request >= bdev->num_channels)
+	if (READ_ONCE(bdev->a52_quarantined) || request >= bdev->num_channels)
 		return NULL;
 	if (bdev->a52_restrict_pipes &&
 	    (request >= 31 || !(bdev->a52_allowed_pipes & BIT(request))))
@@ -1463,6 +1481,29 @@ err_disable_clk:
 	return ret;
 }
 
+/*
+ * A52 remote power-loss containment. Retain DMA allocations and mappings;
+ * neither QMI deletion nor a crash notification proves hardware reset.
+ * This closes future software entry points, not accesses already in flight
+ * at the instant the DSP/hardware failed.
+ */
+void qcom_bam_a52_quarantine(struct device *dev)
+{
+	struct bam_device *bdev = dev_get_drvdata(dev);
+	int i;
+
+	if (!bdev || !bdev->a52_restrict_pipes ||
+	    xchg(&bdev->a52_quarantined, true))
+		return;
+	disable_irq(bdev->irq);
+	tasklet_kill(&bdev->task);
+	for (i = 0; i < bdev->num_channels; i++)
+		if (bdev->a52_allowed_pipes & BIT(i))
+			vchan_synchronize(&bdev->channels[i].vc);
+	dev_err(dev, "P490 BAM_QUARANTINE retain_dma=1\n");
+}
+EXPORT_SYMBOL_GPL(qcom_bam_a52_quarantine);
+
 static int bam_dma_remove(struct platform_device *pdev)
 {
 	struct bam_device *bdev = platform_get_drvdata(pdev);
@@ -1561,6 +1602,7 @@ static struct platform_driver bam_dma_driver = {
 	.remove = bam_dma_remove,
 	.driver = {
 		.name = "bam-dma-engine",
+		.suppress_bind_attrs = IS_ENABLED(CONFIG_A52_NGD_LEGACY),
 		.pm = &bam_dma_pm_ops,
 		.of_match_table = bam_of_match,
 	},

@@ -1,0 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _QCOM_BAM_A52_H
+#define _QCOM_BAM_A52_H
+struct device;
+/* Stop software access; does not prove remote hardware reset. */
+void qcom_bam_a52_quarantine(struct device *dev);
+#endif
