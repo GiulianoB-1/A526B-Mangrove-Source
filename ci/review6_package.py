@@ -4,9 +4,9 @@ import argparse, gzip, hashlib, json, subprocess
 from pathlib import Path
 from p480_boot_repack import parse_boot
 
-BASE = "eab88eb58e92c23caa2b28023fcaf5da434356d3"
+BASE = "6a8f09c0184ed830462e2d6cf15a5022d1050bfc"
 p = argparse.ArgumentParser()
-p.add_argument("--variant", choices=["P488-CMDLINE", "P487-SPK2", "SD1"], required=True)
+p.add_argument("--variant", choices=["P488-CMDLINE", "P487-SPK3", "SD1"], required=True)
 p.add_argument("--source", required=True)
 args = p.parse_args()
 pkg = Path("package/A3C")
@@ -44,7 +44,7 @@ if args.variant == "P488-CMDLINE":
     assert git("diff", BASE, args.source, "--", "ci/build.config") == ""
     assert "CONFIG_SND_SOC_TAS256x=y" not in cfg
     assert "CONFIG_MMC_SDHCI_MSM=y" not in cfg
-elif args.variant == "P487-SPK2":
+elif args.variant == "P487-SPK3":
     assert "CONFIG_SND_SOC_TAS256x=y" in cfg
     assert "CONFIG_MMC_SDHCI_MSM=y" in cfg
     assert "CONFIG_MMC_CQHCI=y" in cfg
@@ -55,11 +55,21 @@ elif args.variant == "P487-SPK2":
     for required in ("tas256x_register_codec(", "register_tas256x_reset_func(", "p487_tas_component_ready"):
         assert required in probe, required
     assert "tas256x_register_misc(" not in probe
-    for marker in (b"P487 TAS IV_PORT 0x1017", b"P487 TAS STREAM", b"P487 TAS CALIB_UNWIND", b"P487 TAS IRQ", b"TAS_PROBE_FAILED", b"P487 DPCM_BE", b"P487 MI2S_CLK", b"P487 MI2S_START_FAIL", b"P487 TAS IV_PORT 0x1017 %s ack"):
+    for marker in (b"P487 TAS IV_PORT 0x1017", b"P487 TAS STREAM", b"P487 TAS CALIB_UNWIND", b"P487 TAS IRQ", b"TAS_PROBE_FAILED", b"P487 DPCM_BE", b"P487 MI2S_CLK", b"P487 MI2S_START_FAIL", b"P487 TAS IV_PORT 0x1017 %s ack", b"P487 ADM_MAP fe="):
         assert marker in native, marker
     codec = Path("drivers/soc/qcom/p472_tg_audio/a3b/asoc/codecs/tas256x/os_layer/src/tas256x-codec.c").read_text()
     assert "p487_playback_authorized" in codec and "tas25xx_send_algo_calibration" in codec
-    assert git("diff", BASE, args.source, "--", "drivers/mmc", "include/linux/mmc/host.h") == ""
+    assert git("diff", BASE, args.source, "--", "drivers/mmc", "include/linux/mmc/host.h", "ci/build.config", "ci/build-manifest.json") == ""
+    runtime = [x for x in changed if not x.startswith(("ci/", ".github/"))]
+    assert runtime == ["drivers/soc/qcom/p472_tg_audio/a3c/p480_adm_compat.h"], runtime
+    adm = Path("drivers/soc/qcom/p472_tg_audio/a3c/p480_adm_compat.h").read_text()
+    orig = git("show", BASE + ":drivers/soc/qcom/p472_tg_audio/a3c/p480_adm_compat.h")
+    assert adm.split("/* TG ADM has no frontend-specific calibration argument.")[0] == orig.split("/* The 5.4 matrix mapper")[0]
+    assert adm.split("/* Applied after")[1] == orig.split("/* Applied after")[1]
+    assert adm.count("return -EOPNOTSUPP;") == 2
+    assert "P480 A3c FE-specific ADM calibration unsupported" not in adm
+    assert "P487 ADM_MAP fe=" in adm
+    (pkg / "P487-SPK3-runtime.diff").write_text(git("diff", BASE, args.source, "--", "drivers/soc/qcom/p472_tg_audio/a3c/p480_adm_compat.h") + "\n")
 else:
     assert "CONFIG_MMC_SDHCI_MSM=y" in cfg
     assert "CONFIG_SND_SOC_TAS256x=y" not in cfg
@@ -80,5 +90,5 @@ assert sha(out.read_bytes()) == sha(data)
     "cmdline_diff": [], "unchanged_from_same_build_staged_boot": True,
     "changed_files": changed, "flash_authorized": False
 }, indent=2) + "\n")
-(pkg / "README-DO-NOT-FLASH.txt").write_text(args.variant + ": review 6 candidate only. NO FLASH UNTIL CLAUDE REVIEWS. No hardware validation claimed.\n")
+(pkg / "README-DO-NOT-FLASH.txt").write_text(args.variant + ": SPK3 candidate only. NO FLASH UNTIL CLAUDE REVIEWS. No hardware validation claimed.\n")
 print(args.variant, sha(data), "PACKAGE_PROOF_PASS_NO_FLASH")
