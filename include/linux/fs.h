@@ -2129,9 +2129,9 @@ struct super_operations {
 	long (*free_cached_objects)(struct super_block *,
 				    struct shrink_control *);
 
-	ANDROID_KABI_RESERVE(1);
-	ANDROID_KABI_RESERVE(2);
-	ANDROID_KABI_RESERVE(3);
+	ANDROID_KABI_USE(1, void *(*clone_mnt_data)(void *));
+	ANDROID_KABI_USE(2, void (*copy_mnt_data)(void *, void *));
+	ANDROID_KABI_USE(3, void (*update_mnt_data)(void *, struct fs_context *));
 	ANDROID_KABI_RESERVE(4);
 };
 
@@ -2428,7 +2428,7 @@ struct file_system_type {
 	struct lock_class_key i_mutex_key;
 	struct lock_class_key i_mutex_dir_key;
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, void *(*alloc_mnt_data)(void));
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);

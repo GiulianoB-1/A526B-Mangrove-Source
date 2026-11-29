@@ -74,7 +74,8 @@ struct vfsmount {
 	struct super_block *mnt_sb;	/* pointer to superblock */
 	int mnt_flags;
 
-	ANDROID_KABI_RESERVE(1);
+	/* ACK sdcardfs per-mount policy, owned by VFS. */
+	ANDROID_KABI_USE(1, void *data);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
