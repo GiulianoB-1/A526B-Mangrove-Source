@@ -1229,7 +1229,7 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 		ctrl->state = QCOM_SLIM_NGD_CTRL_AWAKE;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
@@ -1246,9 +1246,13 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 		complete(&ctrl->qmi.qmi_comp);
 		if (!pm_runtime_enabled(ctrl->dev) ||
 				!pm_runtime_suspended(ctrl->dev))
-			qcom_slim_ngd_runtime_resume(ctrl->dev);
+			ret = qcom_slim_ngd_runtime_resume(ctrl->dev);
 		else
-			pm_runtime_resume(ctrl->dev);
+			ret = pm_runtime_resume(ctrl->dev);
+		if (ret < 0) {
+			dev_err(ctrl->dev, "NGD resume failed: %d\n", ret);
+			return ret;
+		}
 		pm_runtime_mark_last_busy(ctrl->dev);
 		pm_runtime_put(ctrl->dev);
 
@@ -1279,9 +1283,7 @@ static int qcom_slim_ngd_qmi_new_server(struct qmi_handle *hdl,
 	qmi->svc_info.sq_node = service->node;
 	qmi->svc_info.sq_port = service->port;
 
-	qcom_slim_ngd_enable(ctrl, true);
-
-	return 0;
+	return qcom_slim_ngd_enable(ctrl, true);
 }
 
 static void qcom_slim_ngd_qmi_del_server(struct qmi_handle *hdl,
