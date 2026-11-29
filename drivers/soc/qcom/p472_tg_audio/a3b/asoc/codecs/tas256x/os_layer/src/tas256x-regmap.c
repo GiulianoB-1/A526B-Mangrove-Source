@@ -57,6 +57,11 @@ static dc_detection_data_t s_dc_detect;
 
 /* Review 6: real I2C-only probe, never expose playback in this image. */
 static bool p487_tas_enabled = true;
+static bool p487_tas_component_ready;
+bool a52_p487_tas_ready(void)
+{
+	return READ_ONCE(p487_tas_component_ready);
+}
 static int __init p487_tas_setup(char *v)
 {
 	return !v || kstrtobool(v, &p487_tas_enabled) ? -EINVAL : 0;
@@ -610,6 +615,12 @@ static int tas256x_enum_put(struct snd_kcontrol *kcontrol,
 		return ret;
 	}
 	plat_data = (struct linux_platform *) p_tas256x->platform_data;
+	mutex_lock(&p_tas256x->codec_lock);
+	if (strstr(ucontrol->id.name, "RECEIVER ENABLE") &&
+	    p_tas256x->p487_playback_authorized) {
+		mutex_unlock(&p_tas256x->codec_lock);
+		return -EBUSY;
+	}
 
 	/* 24-09-20 Added Braces to Support Multplie lines in if else loop */
 	if (strnstr(ucontrol->id.name, "LEFT", MAX_STRING)) {
@@ -680,6 +691,7 @@ static int tas256x_enum_put(struct snd_kcontrol *kcontrol,
 		dev_err(plat_data->dev, "Invalid Channel %s\n",
 			ucontrol->id.name);
 	}
+	mutex_unlock(&p_tas256x->codec_lock);
 	return ret;
 }
 
@@ -1026,7 +1038,8 @@ static void init_work_routine(struct work_struct *work)
 	mutex_lock(&p_tas256x->codec_lock);
 #endif
 	/* No restart during teardown or suspend. */
-	if (!READ_ONCE(plat_data->stopping) && !plat_data->mb_runtime_suspend)
+	if (!READ_ONCE(plat_data->stopping) && !plat_data->mb_runtime_suspend &&
+	    p_tas256x->p487_playback_authorized)
 		tas256x_init_work_func(p_tas256x);
 
 #if IS_ENABLED(CONFIG_TAS256X_CODEC)
@@ -1115,7 +1128,7 @@ struct tas256x_priv *g_p_tas256x;
 void tas256x_software_reset(void *prv_data)
 {
 	pr_info("[TI-SmartPA:%s]\n", __func__);
-	if (g_p_tas256x)
+	if (g_p_tas256x && READ_ONCE(g_p_tas256x->p487_playback_authorized))
 		schedule_delayed_work(&g_p_tas256x->dc_work, msecs_to_jiffies(10));
 }
 
@@ -1129,7 +1142,8 @@ static void dc_work_routine(struct work_struct *work)
 #if IS_ENABLED(CONFIG_TAS256X_CODEC)
 	mutex_lock(&p_tas256x->codec_lock);
 #endif
-	if (!READ_ONCE(plat_data->stopping) && !plat_data->mb_runtime_suspend)
+	if (!READ_ONCE(plat_data->stopping) && !plat_data->mb_runtime_suspend &&
+	    p_tas256x->p487_playback_authorized)
 		tas256x_dc_work_func(p_tas256x, READ_ONCE(s_dc_detect.channel));
 
 #if IS_ENABLED(CONFIG_TAS256X_CODEC)
@@ -1311,7 +1325,14 @@ static int tas256x_parse_dt(struct device *dev,
 			p_tas256x->mn_vbat);
 		p_tas256x->curr_mn_vbat = p_tas256x->mn_vbat;
 	}
-	/* Probe-only image: no algorithm initialization or EFS access. */
+	if (!rc) {
+		u32 port;
+		rc = of_property_read_u32(np, "ti,port_id", &port);
+		if (!rc && port != 0x1016)
+			rc = -EINVAL;
+		if (!rc)
+			tas25xx_parse_algo_dt(np);
+	}
 EXIT:
 	return rc;
 }
@@ -1522,10 +1543,16 @@ static int tas256x_i2c_probe(struct i2c_client *p_client,
 		}
 	}
 
-	/* No ASoC component, misc, DC callback or enabled IRQ in this diagnostic.
-	 * QUIN stays filtered; a real I2C bind is the only purpose of this image. */
-	dev_info(&p_client->dev, "P487 TAS MISC_GATED reason=PROBE_REVIEW\n");
+	/* Publish only after real physical probe and shutdown readback. */
+	n_result = tas256x_register_codec(p_tas256x);
+	if (n_result)
+		goto err;
+	g_p_tas256x = p_tas256x;
+	register_tas256x_reset_func(tas256x_software_reset, &s_dc_detect);
+	dev_info(&p_client->dev, "P487 TAS MISC_GATED reason=SPK1\n");
 	WRITE_ONCE(plat_data->probe_ready, true);
+	WRITE_ONCE(p487_tas_component_ready, true);
+	/* TG init_work unmasks faults on actual playback; remain masked in shutdown. */
 	dev_info(&p_client->dev, "P487 TAS PROBE_READY channels=2 left=0x4d right=0x4c shutdown=1\n");
 	return 0;
 
@@ -1558,6 +1585,9 @@ static int tas256x_i2c_remove(struct i2c_client *p_client)
 	struct linux_platform *plat = p_tas256x->platform_data;
 	int i;
 
+	WRITE_ONCE(p487_tas_component_ready, false);
+	register_tas256x_reset_func(NULL, NULL);
+	g_p_tas256x = NULL;
 	mutex_lock(&plat->irq_lock);
 	WRITE_ONCE(plat->stopping, true);
 	mutex_unlock(&plat->irq_lock);
@@ -1569,7 +1599,8 @@ static int tas256x_i2c_remove(struct i2c_client *p_client)
 #if IS_ENABLED(CONFIG_TAS25XX_ALGO) && IS_ENABLED(CONFIG_PLATFORM_QCOM)
 	cancel_delayed_work_sync(&p_tas256x->dc_work);
 #endif
-	/* Hold the shared reset on unbind; no component was published. */
+	/* Hold the shared reset on unbind after unregistering the component. */
+	tas256x_deregister_codec(p_tas256x);
 	return gpio_direction_output(p_tas256x->devs[0]->mn_reset_gpio, 0);
 }
 
