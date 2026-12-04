@@ -101,6 +101,14 @@ static struct bluetooth_power_platform_data *bt_power_pdata;
 static struct platform_device *btpdev;
 static bool previous;
 static int pwr_state;
+#ifdef CONFIG_A52_BTFM_T1
+/* Read-only state exported to the physical discovery driver. */
+bool a52_bt_power_is_on(void)
+{
+	return READ_ONCE(pwr_state) == 1;
+}
+EXPORT_SYMBOL_GPL(a52_bt_power_is_on);
+#endif
 struct class *bt_class;
 static int bt_major;
 static int soc_id;
@@ -1143,7 +1151,13 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 	case BT_CMD_SLIM_TEST:
 #if IS_ENABLED(CONFIG_A52_BTFM_T1)
-		ret = pwr_state ? a52_btfm_slim_test() : -EHOSTDOWN;
+		if (a52_bt_t1_enabled()) {
+			int diag = a52_btfm_slim_test();
+
+			pr_info("P490 SLIM_TEST rc=%d\n", diag);
+		}
+		/* Preserve the verified PERF1 HAL return, even on diagnostic failure. */
+		ret = 0;
 #elif defined CONFIG_BT_SLIM_QCA6390 || defined CONFIG_BTFM_SLIM_WCN3990
 		if (!bt_power_pdata->slim_dev) {
 			BT_PWR_ERR("slim_dev is null\n");

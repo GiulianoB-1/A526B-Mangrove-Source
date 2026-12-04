@@ -5,6 +5,10 @@
  * No DTB/DTBO write, no SPS, no QMI client, no global BAM reset.
  */
 #include <linux/init.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
+#include <linux/mutex.h>
+#include <linux/btfm-slim-a52.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/iommu.h>
@@ -40,6 +44,14 @@ struct a52_ngd_bam {
 	u32 rx, tx, pipes, ees, mask;
 };
 static struct a52_ngd_graph graph;
+static DEFINE_MUTEX(a52_t1_enable_lock);
+static bool a52_t1_attempted;
+static bool a52_t1_active;
+
+bool a52_bt_t1_enabled(void)
+{
+	return READ_ONCE(a52_t1_active);
+}
 
 /* Detached dynamic nodes own their property lists from allocation onward. */
 static struct property *a52_prop(const char *name, const void *value, int len)
@@ -323,12 +335,57 @@ out_legacy:
 	return ret;
 }
 
-static int __init a52_ngd_legacy_init(void)
+/* No hardware, OF graph, or provider registration from boot init. */
+static ssize_t enable_store(struct kobject *kobj, struct kobj_attribute *attr,
+			    const char *buf, size_t count)
 {
-	int ret = a52_register_graph();
+	int ret;
 
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	mutex_lock(&a52_t1_enable_lock);
+	if (a52_t1_attempted) {
+		ret = -EALREADY;
+		goto out;
+	}
+	a52_t1_attempted = true; /* consume even on failure; reboot to retry */
+	/* Register only the T1 drivers after the explicit root write.
+	 * The A52 probe guards exclude existing unrelated DT nodes.
+	 */
+	ret = qcom_bam_a52_register();
+	if (!ret)
+		ret = a52_ngd_register_driver();
+#ifdef CONFIG_A52_BTFM_T1
+	if (!ret)
+		ret = a52_btfm_register_driver();
+#endif
+	if (!ret)
+		ret = a52_register_graph();
 	if (ret)
 		pr_err("P490 NGD_ADAPTER rc=%d\n", ret);
+	else
+		WRITE_ONCE(a52_t1_active, true);
+	pr_info("P490 T1_ENABLE rc=%d\n", ret);
+	/* No unregister/automatic retry: T1 lifetime is until reboot. */
+out:
+	mutex_unlock(&a52_t1_enable_lock);
+	return ret ? ret : count;
+}
+
+static struct kobj_attribute a52_t1_enable_attr =
+	__ATTR(enable, 0200, NULL, enable_store);
+
+static int __init a52_ngd_legacy_init(void)
+{
+	struct kobject *kobj;
+	int ret;
+
+	kobj = kobject_create_and_add("a52_bt_t1", kernel_kobj);
+	if (!kobj)
+		return -ENOMEM;
+	ret = sysfs_create_file(kobj, &a52_t1_enable_attr.attr);
+	if (ret)
+		kobject_put(kobj);
 	return ret;
 }
 late_initcall(a52_ngd_legacy_init);

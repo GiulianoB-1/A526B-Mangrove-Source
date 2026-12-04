@@ -23,6 +23,9 @@ enum {
 #define BTFM_HW_REV_MSB 0x01
 #define BTFM_HW_REV_LSB 0x02
 
+static DEFINE_MUTEX(a52_btfm_test_lock);
+static bool a52_btfm_test_probe;
+
 struct a52_btfm {
 	struct slim_device *pgd, *ifd;
 	struct mutex lock;
@@ -186,6 +189,9 @@ static int a52_btfm_probe(struct slim_device *pgd)
 	struct a52_btfm *bt;
 	int ret;
 
+	/* Explicit SLIM_TEST is the only trigger; no deferred boot traffic. */
+	if (!READ_ONCE(a52_btfm_test_probe) || !a52_bt_power_is_on())
+		return -ENODEV;
 	if (!a52_btfm_match_pgd(dev, NULL))
 		return -ENODEV;
 	parent = of_get_parent(dev->of_node);
@@ -204,7 +210,7 @@ static int a52_btfm_probe(struct slim_device *pgd)
 	bt->ifd = of_slim_get_device(pgd->ctrl, np);
 	of_node_put(np);
 	if (!bt->ifd)
-		return -EPROBE_DEFER;
+		return -ENODEV;
 	ret = devm_add_action_or_reset(dev, a52_btfm_put_ifd, bt->ifd);
 	if (ret)
 		return ret;
@@ -216,7 +222,7 @@ static int a52_btfm_probe(struct slim_device *pgd)
 	ret = a52_btfm_verify(bt);
 	dev_info(dev, "P490 BTFM_PROBE rc=%d\n", ret);
 	if (ret)
-		return ret == -EHOSTDOWN ? ret : -EPROBE_DEFER;
+		return ret; /* no deferred-probe retry loop in T1 */
 	ret = devm_snd_soc_register_component(dev, &a52_btfm_component,
 					      btfmslim_dai, ARRAY_SIZE(btfmslim_dai));
 	dev_info(dev, "P490 BTFM_CODEC_REGISTER rc=%d\n", ret);
@@ -247,10 +253,17 @@ int a52_btfm_slim_test(void)
 	struct a52_btfm *bt;
 	int ret;
 
+	if (!a52_bt_t1_enabled() || !a52_bt_power_is_on())
+		return -EHOSTDOWN;
+	mutex_lock(&a52_btfm_test_lock);
 	dev = bus_find_device(&slimbus_bus, NULL, NULL, a52_btfm_match_pgd);
-	if (!dev)
-		return -ENODEV;
+	if (!dev) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	WRITE_ONCE(a52_btfm_test_probe, true);
 	ret = device_attach(dev);
+	WRITE_ONCE(a52_btfm_test_probe, false);
 	if (ret <= 0) {
 		ret = ret < 0 ? ret : -ENODEV;
 		goto out;
@@ -265,8 +278,13 @@ int a52_btfm_slim_test(void)
 	device_unlock(dev);
 out:
 	put_device(dev);
+out_unlock:
+	mutex_unlock(&a52_btfm_test_lock);
 	return ret;
 }
 
-module_slim_driver(a52_btfm_driver);
+int a52_btfm_register_driver(void)
+{
+	return slim_driver_register(&a52_btfm_driver);
+}
 MODULE_LICENSE("GPL");

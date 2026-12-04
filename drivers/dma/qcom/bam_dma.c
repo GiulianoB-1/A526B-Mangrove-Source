@@ -1315,6 +1315,10 @@ static int bam_dma_probe(struct platform_device *pdev)
 	struct resource *iores;
 	int ret, i;
 
+	/* The diagnostic provider is scoped to the dynamically created BAM. */
+	if (IS_ENABLED(CONFIG_A52_NGD_LEGACY) &&
+	    !of_property_read_bool(pdev->dev.of_node, "a52,legacy-slim-bam"))
+		return -ENODEV;
 	bdev = devm_kzalloc(&pdev->dev, sizeof(*bdev), GFP_KERNEL);
 	if (!bdev)
 		return -ENOMEM;
@@ -1631,7 +1635,14 @@ static struct platform_driver bam_dma_driver = {
 	},
 };
 
+#ifdef CONFIG_A52_NGD_LEGACY
+int qcom_bam_a52_register(void)
+{
+	return platform_driver_register(&bam_dma_driver);
+}
+#else
 module_platform_driver(bam_dma_driver);
+#endif
 
 MODULE_AUTHOR("Andy Gross <agross@codeaurora.org>");
 MODULE_DESCRIPTION("QCOM BAM DMA engine driver");

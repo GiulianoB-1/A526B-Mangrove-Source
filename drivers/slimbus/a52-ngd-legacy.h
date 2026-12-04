@@ -6,6 +6,7 @@
 struct device;
 struct a52_ngd_bam;
 #ifdef CONFIG_A52_NGD_LEGACY
+int a52_ngd_register_driver(void);
 int a52_ngd_bam_prepare(struct device *dev, u32 status,
 		       struct a52_ngd_bam **state);
 void a52_ngd_bam_destroy(struct device *dev, struct a52_ngd_bam **state);

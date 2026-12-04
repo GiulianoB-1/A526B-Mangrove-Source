@@ -1816,6 +1816,10 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	struct resource *res;
 	int ret;
 
+	/* In the diagnostic config, never bind unrelated existing NGD nodes. */
+	if (IS_ENABLED(CONFIG_A52_NGD_LEGACY) &&
+	    !of_property_read_bool(dev->of_node, "a52,legacy-ngd"))
+		return -ENODEV;
 	ctrl = devm_kzalloc(dev, sizeof(*ctrl), GFP_KERNEL);
 	if (!ctrl)
 		return -ENOMEM;
@@ -1836,16 +1840,17 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
+	if (ctrl->a52_legacy) {
+		ctrl->a52_irq = res->start;
+		irq_set_status_flags(ctrl->a52_irq, IRQ_NOAUTOEN);
+	}
 	ret = devm_request_irq(dev, res->start, qcom_slim_ngd_interrupt,
 			       IRQF_TRIGGER_HIGH, "slim-ngd", ctrl);
 	if (ret) {
+		if (ctrl->a52_legacy)
+			irq_clear_status_flags(ctrl->a52_irq, IRQ_NOAUTOEN);
 		dev_err(&pdev->dev, "request IRQ failed\n");
 		return ret;
-	}
-
-	if (ctrl->a52_legacy) {
-		ctrl->a52_irq = res->start;
-		disable_irq(ctrl->a52_irq);
 	}
 	ctrl->dev = dev;
 	ctrl->framer.rootfreq = SLIM_ROOT_FREQ >> 3;
@@ -1964,6 +1969,13 @@ static struct platform_driver qcom_slim_ngd_driver = {
 	},
 };
 
+#ifdef CONFIG_A52_NGD_LEGACY
+int a52_ngd_register_driver(void)
+{
+	return platform_driver_register(&qcom_slim_ngd_ctrl_driver);
+}
+#else
 module_platform_driver(qcom_slim_ngd_ctrl_driver);
+#endif
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Qualcomm SLIMBus NGD controller");
