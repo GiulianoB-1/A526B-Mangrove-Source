@@ -90,8 +90,8 @@ def evidence():
 if VAR=="evidence":
     evidence()
     sys.exit(0)
-req(VAR in ("A","B"),"variant")
-expected=A if VAR=="A" else T1
+req(VAR=="A2","variant")
+expected="1f9bfce57b1d99af30372265ef95d2ff92b126dd"
 req(subprocess.check_output(["git","-C",str(SRC),"rev-parse","HEAD"]).decode().strip()==expected,"source identity")
 req(not subprocess.check_output(["git","-C",str(SRC),"status","--porcelain","--untracked-files=no"]).strip(),"tracked source clean")
 old=git("show",PERF+":ci/build.config")
@@ -99,8 +99,12 @@ req(sha(old)==PERF_CONFIG and old==(SRC/"ci/build.config").read_bytes(),"verifie
 new=(OUT/".config").read_bytes()
 a,b=config(old),config(new)
 delta={k:(a.get(k),b.get(k)) for k in a.keys()|b.keys() if a.get(k)!=b.get(k)}
-allowed={"OF_DYNAMIC":(None,"y"),"SPI_DYNAMIC":(None,"y")} if VAR=="A" else {"SLIMBUS":("n","y"),"SLIM_QCOM_NGD_CTRL":(None,"y"),"QCOM_BAM_DMA":("n","y"),"SLIM_QCOM_CTRL":(None,"n"),"MFD_WCD934X":(None,"n"),"SND_SOC_WCD9335":(None,"n"),"A52_NGD_LEGACY":(None,"n")}
+allowed={"OF_DYNAMIC":(None,"y"),"SPI_DYNAMIC":(None,"y")}
 req(delta==allowed,"unexpected config delta "+repr(delta))
+with auth("a",15875690007,47393750268,"910869cc899047d3439c9d00f1ecba0fa4d92b81","31aa70c41585ce5899c86ad01999565e7c47aa089f732a3850cfacdadab87862") as z:
+    prior=members(z,[".config","provenance.json"])
+req(json.loads(prior["provenance.json"])["source_commit"]==A,"A source pin")
+req(new==prior[".config"],"A2 config must be byte-identical to A")
 for k in ("QCOM_RPROC_COMMON","QCOM_QMI_HELPERS","DMA_ENGINE","DMA_VIRTUAL_CHANNELS","OF_KOBJ","SECURITY_SELINUX","P479_H4","BLK_INLINE_ENCRYPTION_FALLBACK","SPI"):
     req(a.get(k)==b.get(k)=="y","baseline dependency "+k)
 req(b.get("OF_OVERLAY")=="n" and b.get("ACPI")=="n" and b.get("SPI_SLAVE")=="n","baseline policy")
@@ -138,12 +142,10 @@ for m in (b"P479 H4 CABLE type=",b"P487 SB ctl="):
     req(m in native,"baseline marker "+repr(m))
 for m in (b"P490 T1_ENABLE rc=",b"P490 BTFM_CODEC_REGISTER rc=",b"P490 NGD_ADAPTER rc="):
     req(m not in native,"adapter marker present "+repr(m))
-if VAR=="A":
-    req(b"P490 NGD_QMI power=on rc=" not in native,"P490 transport in A")
-    req(b"Bad of_node_put" in native,"OF refcount diagnostic absent")
-else:
-    for symbol in (b"qcom_slim_ngd_ctrl_probe",b"bam_dma_probe",b"slimbus_init"):
-        req(re.search(rb"\s"+symbol+rb"(?:\.[^\s]+)?$",smap,re.M),"native transport symbol absent "+repr(symbol))
+req(b"P490 NGD_QMI power=on rc=" not in native,"P490 transport in A2")
+req(b"Bad of_node_put" in native,"original OF refcount diagnostic absent")
+req(b"A52 OF_STATIC_PUT_BLOCKED %pOF caller=%pS" in native,"A2 guard marker absent")
+req(re.search(rb"\sof_node_put$",smap,re.M),"of_node_put not linked")
 compressed=subprocess.run(["gzip","-n","-c"],input=native,capture_output=True,check=True).stdout
 boot_header=bytearray(p["header_page"])
 struct.pack_into("<I",boot_header,8,len(compressed))
@@ -182,7 +184,8 @@ name="P490-BISECT-"+VAR+"-DO-NOT-FLASH.boot.img"
 (pkg/"initcalls.txt").write_text("\n".join(initcalls(smap))+"\n")
 (pkg/"kernel-build.txt").write_text(banner+"\n")
 (pkg/"README-DO-NOT-FLASH.txt").write_text("Diagnostic bisect "+VAR+". NO FLASH until Claude review. No hardware validation. Original T1 and verified PERF1 preserved.\n")
-(pkg/"P490-T1-HANG-BISECT.md").write_bytes(Path("ci/P490-T1-HANG-BISECT.md").read_bytes())
-report=dict(variant=VAR,source_commit=expected,ci_commit=git("rev-parse","HEAD").decode().strip(),template_commit=PERF,template_artifact_id=15328143547,template_archive_sha256=PERF_ZIP,template_boot_sha256=PERF_BOOT,boot_sha256=sha(out),image_sha256=sha(native),image_header=read_arm64_image_header(native),compressed_kernel_bytes=len(compressed),config_sha256=sha(new),system_map_sha256=sha(smap),kernel_banner=banner,kernel_build_time=timestamp.group(),flash_authorized=False,hardware_validated=False,invariants=invariants,config_delta=delta)
+(pkg/"P490-A2-REVIEW20.md").write_bytes(Path("ci/P490-A2-REVIEW20.md").read_bytes())
+(pkg/"A-to-A2.diff").write_bytes(git("diff",A,expected,"--","drivers/of/dynamic.c"))
+report=dict(variant=VAR,source_commit=expected,ci_commit=git("rev-parse","HEAD").decode().strip(),template_commit=PERF,template_artifact_id=15328143547,template_archive_sha256=PERF_ZIP,template_boot_sha256=PERF_BOOT,boot_sha256=sha(out),image_sha256=sha(native),image_header=read_arm64_image_header(native),compressed_kernel_bytes=len(compressed),config_sha256=sha(new),system_map_sha256=sha(smap),kernel_banner=banner,kernel_build_time=timestamp.group(),flash_authorized=False,hardware_validated=False,invariants=invariants,config_delta=delta,bisect_a_source=A,bisect_a_artifact_id=15875690007,bisect_a_config_sha256=sha(prior[".config"]),config_identical_to_A=True)
 (pkg/"provenance.json").write_text(json.dumps(report,indent=2,sort_keys=True)+"\n")
 print(json.dumps(report,indent=2,sort_keys=True))
