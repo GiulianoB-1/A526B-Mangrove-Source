@@ -45,8 +45,25 @@ EXPORT_SYMBOL(of_node_get);
  */
 void of_node_put(struct device_node *node)
 {
-	if (node)
-		kobject_put(&node->kobj);
+	if (!node)
+		return;
+
+	/*
+	 * Static FDT nodes retain their initial reference for kernel lifetime.
+	 * OF iterators may call this with devtree_lock held and IRQs disabled.
+	 * Never enter kobject cleanup from the final static-node put.
+	 */
+	if (!of_node_check_flag(node, OF_DYNAMIC)) {
+		if (kref_read(&node->kobj.kref) > 1 &&
+		    refcount_dec_not_one(&node->kobj.kref.refcount))
+			return;
+
+		pr_err_ratelimited("A52 OF_STATIC_PUT_BLOCKED %pOF caller=%pS\n",
+				   node, __builtin_return_address(0));
+		return;
+	}
+
+	kobject_put(&node->kobj);
 }
 EXPORT_SYMBOL(of_node_put);
 
