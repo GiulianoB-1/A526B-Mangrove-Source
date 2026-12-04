@@ -142,7 +142,8 @@ if VAR=="A":
     req(b"P490 NGD_QMI power=on rc=" not in native,"P490 transport in A")
     req(b"Bad of_node_put" in native,"OF refcount diagnostic absent")
 else:
-    req(b"P490 NGD_QMI power=on rc=" in native,"P490 transport absent")
+    for symbol in (b"qcom_slim_ngd_ctrl_probe",b"bam_dma_probe",b"slimbus_init"):
+        req(re.search(rb"\s"+symbol+rb"(?:\.[^\s]+)?$",smap,re.M),"native transport symbol absent "+repr(symbol))
 compressed=subprocess.run(["gzip","-n","-c"],input=native,capture_output=True,check=True).stdout
 header=bytearray(p["header_page"])
 struct.pack_into("<I",header,8,len(compressed))

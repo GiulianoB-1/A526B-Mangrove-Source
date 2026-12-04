@@ -88,7 +88,13 @@ jobs:
           mkdir "$out"
           cp "$src/ci/build.config" "$out/.config"
           make -C "$src" O="$out" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 olddefconfig
-          cmp "$src/ci/build.config" "$out/.config"
+          if [ "$VARIANT" = A ]; then
+            # Visible OF_DYNAMIC=n can now be serialized by Kconfig.
+            # Require every other baseline byte unchanged.
+            sed '/^# CONFIG_OF_DYNAMIC is not set$/d' "$out/.config" | cmp "$src/ci/build.config" -
+          else
+            cmp "$src/ci/build.config" "$out/.config"
+          fi
           if [ "$VARIANT" = A ]; then
             "$src/scripts/config" --file "$out/.config" --enable OF_DYNAMIC
           else
