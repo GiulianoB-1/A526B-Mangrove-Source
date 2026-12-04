@@ -1,4 +1,4 @@
-name: Review16 foundation compile check (NOT T1, NO FLASH)
+name: Review17 T1 diagnostic build and authenticated package (NO FLASH)
 on:
   push:
     branches:
@@ -17,6 +17,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: review16-foundation-${{ github.ref }}
   cancel-in-progress: true
@@ -147,5 +148,47 @@ jobs:
         with:
           name: P490-T1-LINK-EVIDENCE-NO-FLASH-${{ github.sha }}
           path: link-evidence/
+          if-no-files-found: error
+          retention-days: 90
+      - name: Authenticate verified PERF1 and previously linked configuration
+        if: github.ref_name == 'review/p490-bta1-slimbus-a2dp'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          mkdir inputs
+          for pair in 'perf 15328143547' 'link 15334341445'; do
+            read -r name id <<< "$pair"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > "inputs/$name.json"
+            curl --fail --silent --show-error --location --retry 3 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" \
+              -o "inputs/$name.zip"
+          done
+          printf '%s  %s\n' 723b5dc8f7f8baa95c657bd7213ea5072f824b8ef018089ed27efa21e4911a8a inputs/perf.zip | sha256sum -c -
+          printf '%s  %s\n' b28f89f778dfc1fd0b5e6285d4337ff2e3613c858b8544ea516c6a9f1c2ee5de inputs/link.zip | sha256sum -c -
+          unzip -p inputs/link.zip probe.config | cmp - out_probe/.config
+      - name: Build diagnostic Image and repackage verified PERF1 template (NO FLASH)
+        if: github.ref_name == 'review/p490-bta1-slimbus-a2dp'
+        env:
+          LOCALVERSION: ''
+        run: |
+          set -Eeuo pipefail
+          make O="$PWD/out_probe" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image
+          python3 -m py_compile ci/p490_t1_package.py
+          python3 ci/p490_t1_package.py
+          cmp ci/build.config out/.config
+          git diff --exit-code HEAD -- ci/build.config ci/build-manifest.json
+          (cd package && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done > SHA256SUMS && sha256sum -c SHA256SUMS)
+          cat package/P490-T1-config.diff package/config-changes.json package/kernel-build.txt package/P490-T1-provenance.json >> "$GITHUB_STEP_SUMMARY"
+          sha256sum package/Image package/P490-BTA1-T1-DO-NOT-FLASH.boot.img
+      - name: Upload authenticated T1 diagnostic package (NO FLASH until review)
+        if: github.ref_name == 'review/p490-bta1-slimbus-a2dp'
+        uses: actions/upload-artifact@v4
+        with:
+          name: P490-BTA1-T1-REVIEW-NO-FLASH-${{ github.sha }}
+          path: package/
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 90
