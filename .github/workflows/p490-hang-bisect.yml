@@ -58,6 +58,10 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Preflight packaging regression test
+        run: |
+          python3 -m py_compile ci/p490_hang_bisect.py
+          python3 ci/test_p490_hang_bisect.py
       - name: Pin isolated source and prove scope
         run: |
           set -Eeuo pipefail

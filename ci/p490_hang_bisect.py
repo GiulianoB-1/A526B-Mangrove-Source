@@ -53,7 +53,7 @@ def members(z, names):
         checked[n]=h
     req(set(names)<=checked.keys(),"required archive members")
     return {n:z.read(n) for n in names}
-def header(image):
+def read_arm64_image_header(image):
     req(len(image)>=64 and image[56:60]==b"ARMd","arm64 Image magic")
     offset,size,flags=struct.unpack_from("<QQQ",image,8)
     req(size>0,"zero arm64 image_size")
@@ -83,7 +83,7 @@ def evidence():
         (pkg/(n+"-initcalls.txt")).write_text("\n".join(ls)+"\n")
     added=counts(et)-counts(ep);removed=counts(ep)-counts(et)
     (pkg/"initcall-delta.json").write_text(json.dumps({"added":dict(added),"removed":dict(removed)},indent=2)+"\n")
-    data={"PERF1":header(ip),"T1":header(it),"PERF1_boot_sha256":PERF_BOOT,"T1_boot_sha256":T1BOOT,"PERF1_compressed_kernel_bytes":len(bp["kernel"]),"T1_compressed_kernel_bytes":len(bt["kernel"]),"boot_partition_bytes":len(x["P491-PERF1.boot.img"]),"cmdline_header":bp["cmdline"],"builtin_cmdline":config(x[".config"])["CMDLINE"],"panic_config":{k:config(x[".config"]).get(k) for k in ("PANIC_ON_OOPS","PANIC_ON_OOPS_VALUE","PANIC_TIMEOUT","CMDLINE_EXTEND")},"initcall_counts":{"PERF1":len(ep),"T1":len(et)},"added_initcalls":dict(added),"removed_initcalls":dict(removed),"flash_authorized":False}
+    data={"PERF1":read_arm64_image_header(ip),"T1":read_arm64_image_header(it),"PERF1_boot_sha256":PERF_BOOT,"T1_boot_sha256":T1BOOT,"PERF1_compressed_kernel_bytes":len(bp["kernel"]),"T1_compressed_kernel_bytes":len(bt["kernel"]),"boot_partition_bytes":len(x["P491-PERF1.boot.img"]),"cmdline_header":bp["cmdline"],"builtin_cmdline":config(x[".config"])["CMDLINE"],"panic_config":{k:config(x[".config"]).get(k) for k in ("PANIC_ON_OOPS","PANIC_ON_OOPS_VALUE","PANIC_TIMEOUT","CMDLINE_EXTEND")},"initcall_counts":{"PERF1":len(ep),"T1":len(et)},"added_initcalls":dict(added),"removed_initcalls":dict(removed),"flash_authorized":False}
     req(config(x[".config"])["CMDLINE"]==config(y[".config"])["CMDLINE"],"cmdline config drift")
     (pkg/"original-image-evidence.json").write_text(json.dumps(data,indent=2,sort_keys=True)+"\n")
     print(json.dumps(data,indent=2,sort_keys=True))
@@ -145,10 +145,10 @@ else:
     for symbol in (b"qcom_slim_ngd_ctrl_probe",b"bam_dma_probe",b"slimbus_init"):
         req(re.search(rb"\s"+symbol+rb"(?:\.[^\s]+)?$",smap,re.M),"native transport symbol absent "+repr(symbol))
 compressed=subprocess.run(["gzip","-n","-c"],input=native,capture_output=True,check=True).stdout
-header=bytearray(p["header_page"])
-struct.pack_into("<I",header,8,len(compressed))
-header[576:608]=calculate_boot_id(parts(compressed,p))
-out=bytearray(header)
+boot_header=bytearray(p["header_page"])
+struct.pack_into("<I",boot_header,8,len(compressed))
+boot_header[576:608]=calculate_boot_id(parts(compressed,p))
+out=bytearray(boot_header)
 for payload,_ in parts(compressed,p):
     out.extend(payload)
     out.extend(b"\0"*(align(len(out),p["page_size"])-len(out)))
@@ -183,6 +183,6 @@ name="P490-BISECT-"+VAR+"-DO-NOT-FLASH.boot.img"
 (pkg/"kernel-build.txt").write_text(banner+"\n")
 (pkg/"README-DO-NOT-FLASH.txt").write_text("Diagnostic bisect "+VAR+". NO FLASH until Claude review. No hardware validation. Original T1 and verified PERF1 preserved.\n")
 (pkg/"P490-T1-HANG-BISECT.md").write_bytes(Path("ci/P490-T1-HANG-BISECT.md").read_bytes())
-report=dict(variant=VAR,source_commit=expected,ci_commit=git("rev-parse","HEAD").decode().strip(),template_commit=PERF,template_artifact_id=15328143547,template_archive_sha256=PERF_ZIP,template_boot_sha256=PERF_BOOT,boot_sha256=sha(out),image_sha256=sha(native),image_header=header(native),compressed_kernel_bytes=len(compressed),config_sha256=sha(new),system_map_sha256=sha(smap),kernel_banner=banner,kernel_build_time=timestamp.group(),flash_authorized=False,hardware_validated=False,invariants=invariants,config_delta=delta)
+report=dict(variant=VAR,source_commit=expected,ci_commit=git("rev-parse","HEAD").decode().strip(),template_commit=PERF,template_artifact_id=15328143547,template_archive_sha256=PERF_ZIP,template_boot_sha256=PERF_BOOT,boot_sha256=sha(out),image_sha256=sha(native),image_header=read_arm64_image_header(native),compressed_kernel_bytes=len(compressed),config_sha256=sha(new),system_map_sha256=sha(smap),kernel_banner=banner,kernel_build_time=timestamp.group(),flash_authorized=False,hardware_validated=False,invariants=invariants,config_delta=delta)
 (pkg/"provenance.json").write_text(json.dumps(report,indent=2,sort_keys=True)+"\n")
 print(json.dumps(report,indent=2,sort_keys=True))
