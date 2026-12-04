@@ -17,6 +17,9 @@ ALLOWED = {
     "SLIM_QCOM_CTRL": (None, "n", "newly visible unrelated controller remains disabled"),
     "QCOM_BAM_DMA": ("n", "y", "native BAM provider"),
     "OF_DYNAMIC": (None, "y", "runtime OF changesets"),
+    "SPI_DYNAMIC": (None, "y", "drivers/spi/Kconfig: def_bool ACPI || OF_DYNAMIC || SPI_SLAVE; OF_DYNAMIC is the sole newly true input"),
+    "MFD_WCD934X": (None, "n", "drivers/mfd/Kconfig: depends on SLIMBUS; visible but remains disabled"),
+    "SND_SOC_WCD9335": (None, "n", "sound/soc/codecs/Kconfig: depends on SLIMBUS; visible but remains disabled"),
     "A52_NGD_LEGACY": (None, "y", "one-shot runtime adapter"),
     "A52_BTFM_T1": (None, "y", "physical WCN3990 diagnostic"),
 }
@@ -50,7 +53,7 @@ with auth("link",15334341445,46320400177,LINK_COMMIT,LINK_ZIP) as z:
     req(new == z.read("probe.config"), "configuration drift from successful diagnostic link")
 a,b = config(old),config(new)
 delta = {k:(a.get(k),b.get(k)) for k in a.keys() | b.keys() if a.get(k)!=b.get(k)}
-req(set(delta) <= set(ALLOWED), "unapproved config delta: " + repr(delta))
+req(set(delta) == set(ALLOWED), "unexpected or missing config delta: " + repr(delta))
 for k,(before,after) in delta.items():
     want_before,want_after,_ = ALLOWED[k]
     req(before == want_before and after == want_after, "unexpected config transition " + k)
@@ -59,6 +62,8 @@ for k,(_,after,_) in ALLOWED.items():
 for k in ("QCOM_RPROC_COMMON","QCOM_QMI_HELPERS","DMA_ENGINE","DMA_VIRTUAL_CHANNELS","OF_KOBJ","SECURITY_SELINUX","P479_H4","BLK_INLINE_ENCRYPTION_FALLBACK"):
     req(a.get(k)==b.get(k)=="y", "baseline dependency "+k)
 req(b.get("OF_OVERLAY")=="n", "overlay must stay off")
+req(a.get("SPI")==b.get("SPI")=="y", "existing SPI framework")
+req(a.get("ACPI")==b.get("ACPI")=="n" and a.get("SPI_SLAVE")==b.get("SPI_SLAVE")=="n", "no unrelated SPI_DYNAMIC cause")
 with auth("perf",15328143547,46308373870,PERF,PERF_ZIP) as z:
     sums = {}
     for line in z.read("SHA256SUMS").decode().splitlines():
@@ -130,7 +135,7 @@ manifest=json.loads(Path("ci/build-manifest.json").read_text())
 req(manifest["kernel_config_sha256"]==PERF_CONFIG and manifest["strict"] and not manifest["missing_required"] and not manifest["flash_authorized"],"baseline manifest")
 manifest.update(kernel_config_sha256=sha(new),diagnostic_only=True,diagnostic_source_commit=commit,flash_authorized=False)
 (pkg/"diagnostic-build-manifest.json").write_text(json.dumps(manifest,indent=2,sort_keys=True)+"\n")
-for name in ("P490-T1-LINK-REVIEW.md","P490-T1-REVIEW17.md"):
+for name in ("P490-T1-LINK-REVIEW.md","P490-T1-REVIEW17.md","P490-T1-REVIEW18-CONFIG-ADDENDUM.md"):
     (pkg/name).write_bytes((Path("ci")/name).read_bytes())
 (pkg/"README-DO-NOT-FLASH.txt").write_text("P490 BTA1-T1 diagnostic only. NO FLASH until Claude approves. No hardware test claimed. Reboot clears one-shot activation; no SSR/removal test.\n")
 report=dict(source_commit=commit,template_commit=PERF,template_artifact_id=15328143547,template_archive_sha256=PERF_ZIP,template_boot_sha256=PERF_BOOT,boot_sha256=sha(out),image_sha256=sha(native),config_sha256=sha(new),system_map_sha256=sha(smap),kernel_banner=banner,kernel_build_time=timestamp.group(),flash_authorized=False,hardware_validated=False,invariants=invariants,production_config_unchanged=True,config_link_reference=LINK_COMMIT)

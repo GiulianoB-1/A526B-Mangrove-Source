@@ -6,6 +6,8 @@ on:
       - review/p490-bta1-slimbus-a2dp
     paths:
       - '.github/workflows/review16-foundation.yml'
+      - 'ci/p490_t1_package.py'
+      - 'ci/P490-T1-REVIEW18-CONFIG-ADDENDUM.md'
       - 'drivers/slimbus/**'
       - 'drivers/dma/qcom/bam_dma.c'
       - 'drivers/bluetooth/**'
