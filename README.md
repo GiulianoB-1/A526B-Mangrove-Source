@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/mangrove-kernel-banner.webp" alt="Mangrove Kernel: mangrove forest illustration" width="760">
+  <img src="assets/mangrove-kernel-banner-v2.png" alt="Mangrove Kernel: mangrove forest illustration" width="760">
 </p>
 
 # Mangrove Kernel
