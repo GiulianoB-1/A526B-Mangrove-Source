@@ -1354,7 +1354,7 @@ static int bam_dma_probe_common(struct platform_device *pdev,
 	bdev->dev = &pdev->dev;
 
 	if (pd) {
-		bdev->layout = &bam_v1_7_reg_info;
+		bdev->layout = bam_v1_7_reg_info;
 		bdev->regs = devm_ioremap_resource(bdev->dev, pd->mem);
 		if (IS_ERR(bdev->regs))
 			return PTR_ERR(bdev->regs);
