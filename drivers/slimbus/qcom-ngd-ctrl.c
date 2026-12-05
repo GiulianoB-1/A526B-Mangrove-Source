@@ -11,6 +11,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dmaengine.h>
 #include <linux/slimbus.h>
+#include <linux/btfm-slim-a52.h>
 #include <linux/delay.h>
 #include <linux/pm_runtime.h>
 #include <linux/of.h>
@@ -715,6 +716,13 @@ static int qcom_slim_ngd_init_rx_msgq(struct qcom_slim_ngd_ctrl *ctrl)
 		return ret;
 	}
 
+	/* Reject any unexpected DMA provider, even if a filter-map name collides. */
+	if (ctrl->a52_legacy &&
+	    ctrl->dma_rx_channel->device->dev != dev->parent) {
+		ret = -EXDEV;
+		goto rel_rx;
+	}
+
 	size = QCOM_SLIM_NGD_DESC_NUM * SLIM_MSGQ_BUF_LEN;
 	/* DMA payload must be mapped in the actual DMA engine's domain. */
 	ctrl->rx_base = dma_alloc_coherent(ctrl->dma_rx_channel->device->dev,
@@ -756,6 +764,13 @@ static int qcom_slim_ngd_init_tx_msgq(struct qcom_slim_ngd_ctrl *ctrl)
 		ret = PTR_ERR(ctrl->dma_tx_channel);
 		ctrl->dma_tx_channel = NULL;
 		return ret;
+	}
+
+	/* Reject any unexpected DMA provider, even if a filter-map name collides. */
+	if (ctrl->a52_legacy &&
+	    ctrl->dma_tx_channel->device->dev != dev->parent) {
+		ret = -EXDEV;
+		goto rel_tx;
 	}
 
 	size = ((QCOM_SLIM_NGD_DESC_NUM + 1) * SLIM_MSGQ_BUF_LEN);

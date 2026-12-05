@@ -31,11 +31,12 @@ struct a52_ngd_bam {
 };
 static DEFINE_MUTEX(a52_t1_enable_lock);
 static bool a52_t1_attempted, a52_t1_active, a52_wrapper_bound;
+static bool a52_wrapper_probe_attempted;
 static struct slim_eaddr a52_pgd, a52_ifd;
 
 bool a52_bt_t1_enabled(void)
 {
-	return READ_ONCE(a52_t1_active);
+	return smp_load_acquire(&a52_t1_active);
 }
 
 int a52_bt_get_eaddrs(struct slim_eaddr *pgd, struct slim_eaddr *ifd)
@@ -102,9 +103,11 @@ static int a52_wrapper_probe(struct platform_device *pdev)
 	of_node_put(irq);
 	if (ret || id != 3)
 		return -EINVAL;
+	if (xchg(&a52_wrapper_probe_attempted, true))
+		return -ENODEV;
 	ret = of_parse_phandle_with_args(np, "iommus", "#iommu-cells", 0, &spec);
 	if (ret)
-		return ret;
+		return -EINVAL;
 	ret = spec.args_count == 2 && spec.args[0] == A52_SID &&
 	      spec.args[1] == 0 && spec.np->phandle ? 0 : -EINVAL;
 	of_node_put(spec.np);
@@ -202,7 +205,7 @@ static ssize_t enable_store(struct kobject *kobj, struct kobj_attribute *attr,
 	if (ret)
 		pr_err("P490 NGD_WRAPPER rc=%d\n", ret);
 	else
-		WRITE_ONCE(a52_t1_active, true);
+		smp_store_release(&a52_t1_active, true);
 	pr_info("P490 T1_ENABLE rc=%d\n", ret);
 out:
 	mutex_unlock(&a52_t1_enable_lock);

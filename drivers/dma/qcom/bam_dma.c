@@ -1500,7 +1500,7 @@ static int bam_dma_probe_common(struct platform_device *pdev,
 	dma_cap_zero(bdev->common.cap_mask);
 	dma_cap_set(DMA_SLAVE, bdev->common.cap_mask);
 	if (pd) {
-		/* No generic channel allocation; only the exact consumer map. */
+		/* Do not expose unused channels to general DMAengine allocation. */
 		dma_cap_set(DMA_PRIVATE, bdev->common.cap_mask);
 		bdev->common.filter.fn = bam_a52_filter;
 		bdev->common.filter.map = bdev->a52_map;
@@ -1688,7 +1688,7 @@ static const struct dev_pm_ops bam_dma_pm_ops = {
 				NULL)
 };
 
-static struct platform_driver bam_dma_driver = {
+static struct platform_driver bam_dma_driver __maybe_unused = {
 	.probe = bam_dma_probe,
 	.remove = bam_dma_remove,
 	.driver = {

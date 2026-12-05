@@ -9,15 +9,14 @@ PERF_ZIP = "723b5dc8f7f8baa95c657bd7213ea5072f824b8ef018089ed27efa21e4911a8a"
 PERF_BOOT = "d759bb6583f7a74e68746d74b52e8872bd72d3b5de052d0654d211620f87cd22"
 PERF_IMAGE = "d1f38d1fe961caf97e9916dc86d4c3cdc503e08c98663294ab436426ce80da9a"
 PERF_CONFIG = "d7abb7e19a44fae577b2e9a5f2665cb6799356a00ee218ad2999931b35f769da"
-LINK_ZIP = "b28f89f778dfc1fd0b5e6285d4337ff2e3613c858b8544ea516c6a9f1c2ee5de"
-LINK_COMMIT = "847e92b0599eb160eac63c6cc83726193d1d2140"
+B_ZIP = "434c306e44ab731fd5eaa391177d02de483a8b4c24f09b4a10a0e2e02ea53d04"
+B_CI = "910869cc899047d3439c9d00f1ecba0fa4d92b81"
+B_SOURCE = "f43cd02e5ac530e066c2bb130eb22d1de7734197"
 ALLOWED = {
     "SLIMBUS": ("n", "y", "native SLIMbus core"),
     "SLIM_QCOM_NGD_CTRL": (None, "y", "native NGD transport"),
     "SLIM_QCOM_CTRL": (None, "n", "newly visible unrelated controller remains disabled"),
     "QCOM_BAM_DMA": ("n", "y", "native BAM provider"),
-    "OF_DYNAMIC": (None, "y", "runtime OF changesets"),
-    "SPI_DYNAMIC": (None, "y", "drivers/spi/Kconfig: def_bool ACPI || OF_DYNAMIC || SPI_SLAVE; OF_DYNAMIC is the sole newly true input"),
     "MFD_WCD934X": (None, "n", "drivers/mfd/Kconfig: depends on SLIMBUS; visible but remains disabled"),
     "SND_SOC_WCD9335": (None, "n", "sound/soc/codecs/Kconfig: depends on SLIMBUS; visible but remains disabled"),
     "A52_NGD_LEGACY": (None, "y", "one-shot runtime adapter"),
@@ -49,8 +48,13 @@ req(subprocess.run(["git","merge-base","--is-ancestor",PERF,"HEAD"]).returncode 
 old = git("show", PERF + ":ci/build.config")
 req(sha(old) == PERF_CONFIG and old == Path("ci/build.config").read_bytes(), "verified production config")
 new = Path("out_probe/.config").read_bytes()
-with auth("link",15334341445,46320400177,LINK_COMMIT,LINK_ZIP) as z:
-    req(new == z.read("probe.config"), "configuration drift from successful diagnostic link")
+with auth("b",15872594199,47393750268,B_CI,B_ZIP) as z:
+    bcfg=z.read(".config")
+    bproof=json.loads(z.read("provenance.json"))
+    req(bproof["source_commit"]==B_SOURCE and bproof["config_sha256"]==sha(bcfg),"B config provenance")
+    req(bproof["variant"]=="B" and not bproof["flash_authorized"],"B variant")
+    expected=bcfg.replace(b"# CONFIG_A52_NGD_LEGACY is not set\\n",b"CONFIG_A52_NGD_LEGACY=y\\nCONFIG_A52_BTFM_T1=y\\n")
+    req(expected!=bcfg and new==expected,"config differs from B beyond exact two adapter symbols")
 a,b = config(old),config(new)
 delta = {k:(a.get(k),b.get(k)) for k in a.keys() | b.keys() if a.get(k)!=b.get(k)}
 req(set(delta) == set(ALLOWED), "unexpected or missing config delta: " + repr(delta))
@@ -61,7 +65,7 @@ for k,(_,after,_) in ALLOWED.items():
     req(b.get(k)==after, "required config state "+k)
 for k in ("QCOM_RPROC_COMMON","QCOM_QMI_HELPERS","DMA_ENGINE","DMA_VIRTUAL_CHANNELS","OF_KOBJ","SECURITY_SELINUX","P479_H4","BLK_INLINE_ENCRYPTION_FALLBACK"):
     req(a.get(k)==b.get(k)=="y", "baseline dependency "+k)
-req(b.get("OF_OVERLAY")=="n", "overlay must stay off")
+req(b.get("OF_OVERLAY")=="n" and b.get("OF_DYNAMIC") in (None,"n") and b.get("SPI_DYNAMIC") in (None,"n"), "dynamic OF/SPI/overlay must stay off")
 req(a.get("SPI")==b.get("SPI")=="y", "existing SPI framework")
 req(a.get("ACPI")==b.get("ACPI")=="n" and a.get("SPI_SLAVE")==b.get("SPI_SLAVE")=="n", "no unrelated SPI_DYNAMIC cause")
 with auth("perf",15328143547,46308373870,PERF,PERF_ZIP) as z:
@@ -90,9 +94,11 @@ def parts(kernel, boot):
 req(p["id"]==calculate_boot_id(parts(p["kernel"],p)),"PERF1 boot ID")
 native=Path("out_probe/arch/arm64/boot/Image").read_bytes()
 smap=Path("out_probe/System.map").read_bytes()
-markers=["P490 T1_ENABLE rc=","P490 NGD_ADAPTER rc=","P490 NGD_PROBE rc=","P490 NGD_QMI power=on rc=","P490 NGD_QMI power=off rc=","P490 NGD_HWVER=","P490 BAM_HW rev=","P490 NGD_PIPES rx=","P490 BAM_PROBE ee=","P490 NGD_DMA sid=0x1026 cb=","P490 NGD_TRANSPORT_REGISTER rc=","P490 SLIM_ENUM ea=","P490 BTFM_HW_REV msb=","P490 BTFM_PROBE rc=","P490 BTFM_CODEC_REGISTER rc=","P490 SLIM_TEST rc=","P490 NGD_REMOTE_LOST retain_dma=1","P490 BAM_QUARANTINE retain_dma=1","P479 H4 CABLE type=","P487 SB ctl="]
+markers=["P490 T1_ENABLE rc=","P490 NGD_WRAPPER rc=","P490 BAM_FILTER client=","P490 NGD_PROBE rc=","P490 NGD_QMI power=on rc=","P490 NGD_QMI power=off rc=","P490 NGD_HWVER=","P490 BAM_HW rev=","P490 NGD_PIPES rx=","P490 BAM_PROBE ee=","P490 NGD_DMA sid=0x1026 cb=","P490 NGD_TRANSPORT_REGISTER rc=","P490 SLIM_ENUM ea=","P490 BTFM_HW_REV msb=","P490 BTFM_PROBE rc=","P490 BTFM_CODEC_REGISTER rc=","P490 SLIM_TEST rc=","P490 NGD_REMOTE_LOST retain_dma=1","P490 BAM_QUARANTINE retain_dma=1","P479 H4 CABLE type=","P487 SB ctl="]
 for m in markers: req(m.encode() in native,"linked marker "+m)
 symbols=["a52_ngd_legacy_init","a52_bt_t1_enabled","a52_bt_power_is_on","a52_ngd_register_driver","qcom_bam_a52_register","a52_btfm_register_driver","a52_btfm_slim_test","qcom_bam_a52_quarantine"]
+req(b"P490 NGD_ADAPTER rc=" not in native,"old OF adapter linked")
+req(not re.search(rb"\\s(?:of_changeset_apply|of_changeset_revert|of_changeset_attach_node)$",smap,re.M),"dynamic OF API linked")
 for s in symbols: req(re.search(rb"\s"+s.encode()+rb"(?:\.[^\s]+)?$",smap,re.M),"linked symbol "+s)
 compressed=subprocess.run(["gzip","-n","-c"],input=native,capture_output=True,check=True).stdout
 header=bytearray(p["header_page"])
@@ -121,7 +127,7 @@ timestamp=re.search(r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|J
 req(timestamp is not None,"kernel build time")
 pkg=Path("package");pkg.mkdir(exist_ok=True)
 (pkg/"Image").write_bytes(native)
-(pkg/"P490-BTA1-T1-DO-NOT-FLASH.boot.img").write_bytes(out)
+(pkg/"P490-BTA1-T1-NO-OF-DO-NOT-FLASH.boot.img").write_bytes(out)
 (pkg/".config").write_bytes(new)
 (pkg/"PERF1.config").write_bytes(old)
 (pkg/"System.map").write_bytes(smap)
@@ -135,9 +141,9 @@ manifest=json.loads(Path("ci/build-manifest.json").read_text())
 req(manifest["kernel_config_sha256"]==PERF_CONFIG and manifest["strict"] and not manifest["missing_required"] and not manifest["flash_authorized"],"baseline manifest")
 manifest.update(kernel_config_sha256=sha(new),diagnostic_only=True,diagnostic_source_commit=commit,flash_authorized=False)
 (pkg/"diagnostic-build-manifest.json").write_text(json.dumps(manifest,indent=2,sort_keys=True)+"\n")
-for name in ("P490-T1-LINK-REVIEW.md","P490-T1-REVIEW17.md","P490-T1-REVIEW18-CONFIG-ADDENDUM.md"):
+for name in ("P490-T1-REVIEW21.md",):
     (pkg/name).write_bytes((Path("ci")/name).read_bytes())
 (pkg/"README-DO-NOT-FLASH.txt").write_text("P490 BTA1-T1 diagnostic only. NO FLASH until Claude approves. No hardware test claimed. Reboot clears one-shot activation; no SSR/removal test.\n")
-report=dict(source_commit=commit,template_commit=PERF,template_artifact_id=15328143547,template_archive_sha256=PERF_ZIP,template_boot_sha256=PERF_BOOT,boot_sha256=sha(out),image_sha256=sha(native),config_sha256=sha(new),system_map_sha256=sha(smap),kernel_banner=banner,kernel_build_time=timestamp.group(),flash_authorized=False,hardware_validated=False,invariants=invariants,production_config_unchanged=True,config_link_reference=LINK_COMMIT)
+report=dict(source_commit=commit,template_commit=PERF,template_artifact_id=15328143547,template_archive_sha256=PERF_ZIP,template_boot_sha256=PERF_BOOT,boot_sha256=sha(out),image_sha256=sha(native),config_sha256=sha(new),system_map_sha256=sha(smap),kernel_banner=banner,kernel_build_time=timestamp.group(),flash_authorized=False,hardware_validated=False,invariants=invariants,production_config_unchanged=True,config_b_reference=B_SOURCE,config_b_archive_sha256=B_ZIP,config_b_sha256=sha(bcfg),dynamic_of_disabled=True)
 (pkg/"P490-T1-provenance.json").write_text(json.dumps(report,indent=2,sort_keys=True)+"\n")
 print(json.dumps(report,indent=2,sort_keys=True))

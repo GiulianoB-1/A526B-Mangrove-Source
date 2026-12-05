@@ -1,0 +1,100 @@
+name: P490 Review21 T1 without dynamic OF (NO FLASH)
+on:
+  push:
+    branches: ['review/p490-bta1-no-of-dynamic']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: p490-no-of-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  t1:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 210
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LOCALVERSION: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prove protected source and remove all OF mutations from adapter
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse verified/perf1-zram^{commit})" = 5d71e196afcb9b22491114c9520528a9daa99609
+          git merge-base --is-ancestor f43cd02e5ac530e066c2bb130eb22d1de7734197 HEAD
+          git diff --exit-code f43cd02e5ac530e066c2bb130eb22d1de7734197 HEAD -- ci/build.config ci/build-manifest.json arch/arm64/configs/gki_defconfig drivers/ufs drivers/scsi/ufs drivers/firmware drivers/soc/qcom/p472_tg_audio fs/fuse arch/arm64/boot/dts drivers/of drivers/iommu ':(exclude)drivers/iommu/arm/arm-smmu/arm-smmu.c'
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+          p='drivers/iommu/arm/arm-smmu/arm-smmu.c'
+          old=subprocess.check_output(['git','show','f43cd02e5ac530e066c2bb130eb22d1de7734197:'+p]).decode()
+          a='if (!ret && dev->of_node &&\n\t    of_property_read_bool(dev->of_node, "a52,legacy-slim-bam") &&'
+          b='if (!ret && IS_ENABLED(CONFIG_A52_NGD_LEGACY) && dev->of_node &&\n\t    of_device_is_compatible(dev->of_node, "qcom,slim-ngd") &&\n\t    !strcmp(dev_name(dev), "3ac0000.slim") &&'
+          assert old.count(a)==1 and Path(p).read_text()==old.replace(a,b)
+          PY
+          ! grep -E 'of_changeset|of_add_property\(|of_remove_property\(|of_attach_node\(|of_detach_node\(' drivers/slimbus/a52-ngd-legacy.c
+          ! grep -E 'select OF_DYNAMIC' drivers/slimbus/Kconfig
+      - name: Authenticate PERF1 and B artifacts
+        run: |
+          set -Eeuo pipefail
+          mkdir inputs
+          for pair in 'perf 15328143547' 'b 15872594199'; do
+            read -r name id <<< "$pair"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > "inputs/$name.json"
+            curl --fail --silent --show-error --location --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" -o "inputs/$name.zip"
+          done
+          printf '%s  %s\n' 723b5dc8f7f8baa95c657bd7213ea5072f824b8ef018089ed27efa21e4911a8a inputs/perf.zip | sha256sum -c -
+          printf '%s  %s\n' 434c306e44ab731fd5eaa391177d02de483a8b4c24f09b4a10a0e2e02ea53d04 inputs/b.zip | sha256sum -c -
+      - name: Configure exact B plus T1 wrapper
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y clang lld llvm binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+          mkdir out out_probe
+          cp ci/build.config out/.config
+          make O="$PWD/out" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 olddefconfig
+          cmp ci/build.config out/.config
+          unzip -p inputs/b.zip .config > out_probe/.config
+          scripts/config --file out_probe/.config --enable A52_NGD_LEGACY --enable A52_BTFM_T1 --disable OF_DYNAMIC --disable SPI_DYNAMIC
+          make O="$PWD/out_probe" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 olddefconfig
+          for s in SLIMBUS SLIM_QCOM_NGD_CTRL QCOM_BAM_DMA A52_NGD_LEGACY A52_BTFM_T1; do grep -Fx "CONFIG_$s=y" out_probe/.config; done
+          ! grep -Ex 'CONFIG_(OF_DYNAMIC|SPI_DYNAMIC|OF_OVERLAY)=y' out_probe/.config
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+          with zipfile.ZipFile('inputs/b.zip') as z:
+              old=z.read('.config')
+          expected=old.replace(b'# CONFIG_A52_NGD_LEGACY is not set\n',b'CONFIG_A52_NGD_LEGACY=y\nCONFIG_A52_BTFM_T1=y\n')
+          assert expected!=old and Path('out_probe/.config').read_bytes()==expected
+          PY
+          scripts/diffconfig ci/build.config out_probe/.config | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Compile changed transport objects
+        run: |
+          set -Eeuo pipefail
+          make O="$PWD/out_probe" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 -j2 drivers/dma/qcom/bam_dma.o drivers/slimbus/qcom-ngd-ctrl.o drivers/slimbus/a52-ngd-legacy.o drivers/slimbus/core.o drivers/bluetooth/btfm_slim_a52.o drivers/bluetooth/bluetooth_power_p473.o drivers/iommu/arm/arm-smmu/arm-smmu.o
+      - name: Full diagnostic Image and vmlinux
+        run: |
+          set -Eeuo pipefail
+          make O="$PWD/out_probe" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image vmlinux
+      - name: Authenticate boot template and package review candidate
+        run: |
+          set -Eeuo pipefail
+          python3 -m py_compile ci/p490_t1_package.py
+          python3 ci/p490_t1_package.py
+          cmp ci/build.config out/.config
+          git diff --exit-code HEAD -- ci/build.config ci/build-manifest.json
+          git diff f43cd02e5ac530e066c2bb130eb22d1de7734197 HEAD -- drivers include > package/review21-source.diff
+          (cd package && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done > SHA256SUMS && sha256sum -c SHA256SUMS)
+          cat package/P490-T1-config.diff package/P490-T1-provenance.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: P490-T1-NO-OF-REVIEW-NO-FLASH-${{ github.sha }}
+          path: package/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 90
