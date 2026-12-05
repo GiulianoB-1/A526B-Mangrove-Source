@@ -214,6 +214,29 @@ out:
 
 static struct kobj_attribute a52_t1_enable_attr =
 	__ATTR(enable, 0200, NULL, enable_store);
+
+#ifdef CONFIG_A52_BTFM_T1
+/* One synchronous diagnostic per explicit root write; no stream setup. */
+static ssize_t btfm_test_store(struct kobject *kobj,
+			       struct kobj_attribute *attr,
+			       const char *buf, size_t count)
+{
+	int ret;
+
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	if (!a52_bt_t1_enabled() || !a52_bt_power_is_on())
+		ret = -EHOSTDOWN;
+	else
+		ret = a52_btfm_slim_test();
+	pr_info("P490 SLIM_TEST rc=%d\n", ret);
+	return ret ? ret : count;
+}
+
+static struct kobj_attribute a52_btfm_test_attr =
+	__ATTR(btfm_test, 0200, NULL, btfm_test_store);
+#endif
+
 static int __init a52_ngd_legacy_init(void)
 {
 	struct kobject *kobj;
@@ -224,7 +247,17 @@ static int __init a52_ngd_legacy_init(void)
 		return -ENOMEM;
 	ret = sysfs_create_file(kobj, &a52_t1_enable_attr.attr);
 	if (ret)
-		kobject_put(kobj);
+		goto err;
+#ifdef CONFIG_A52_BTFM_T1
+	ret = sysfs_create_file(kobj, &a52_btfm_test_attr.attr);
+	if (ret) {
+		sysfs_remove_file(kobj, &a52_t1_enable_attr.attr);
+		goto err;
+	}
+#endif
+	return 0;
+err:
+	kobject_put(kobj);
 	return ret;
 }
 late_initcall(a52_ngd_legacy_init);
