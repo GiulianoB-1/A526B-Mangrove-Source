@@ -395,6 +395,8 @@ struct bam_device {
 	u32 a52_allowed_pipes;
 	bool a52_restrict_pipes;
 	bool a52_quarantined;
+	struct dma_slave_map a52_map[2];
+	u32 a52_pipe[2];
 
 	const struct reg_offset_data *layout;
 
@@ -547,6 +549,11 @@ void qcom_bam_a52_block_mmio(void)
 }
 EXPORT_SYMBOL_GPL(qcom_bam_a52_block_mmio);
 
+bool qcom_bam_a52_mmio_blocked(void)
+{
+	return READ_ONCE(a52_remote_lost);
+}
+
 static bool bam_a52_blocked(struct bam_device *bdev)
 {
 	return READ_ONCE(bdev->a52_quarantined) ||
@@ -651,8 +658,10 @@ static void bam_free_chan(struct dma_chan *chan)
 	}
 
 err:
-	pm_runtime_mark_last_busy(bdev->dev);
-	pm_runtime_put_autosuspend(bdev->dev);
+	if (!bdev->a52_restrict_pipes) {
+		pm_runtime_mark_last_busy(bdev->dev);
+		pm_runtime_put_autosuspend(bdev->dev);
+	}
 }
 
 /**
@@ -847,8 +856,10 @@ static int bam_pause(struct dma_chan *chan)
 	writel_relaxed(1, bam_addr(bdev, bchan->id, BAM_P_HALT));
 	bchan->paused = 1;
 	spin_unlock_irqrestore(&bchan->vc.lock, flag);
-	pm_runtime_mark_last_busy(bdev->dev);
-	pm_runtime_put_autosuspend(bdev->dev);
+	if (!bdev->a52_restrict_pipes) {
+		pm_runtime_mark_last_busy(bdev->dev);
+		pm_runtime_put_autosuspend(bdev->dev);
+	}
 
 	return 0;
 }
@@ -873,8 +884,10 @@ static int bam_resume(struct dma_chan *chan)
 	writel_relaxed(0, bam_addr(bdev, bchan->id, BAM_P_HALT));
 	bchan->paused = 0;
 	spin_unlock_irqrestore(&bchan->vc.lock, flag);
-	pm_runtime_mark_last_busy(bdev->dev);
-	pm_runtime_put_autosuspend(bdev->dev);
+	if (!bdev->a52_restrict_pipes) {
+		pm_runtime_mark_last_busy(bdev->dev);
+		pm_runtime_put_autosuspend(bdev->dev);
+	}
 
 	return 0;
 }
@@ -998,8 +1011,10 @@ static irqreturn_t bam_dma_irq(int irq, void *data)
 		writel_relaxed(clr_mask, bam_addr(bdev, 0, BAM_IRQ_CLR));
 	}
 
-	pm_runtime_mark_last_busy(bdev->dev);
-	pm_runtime_put_autosuspend(bdev->dev);
+	if (!bdev->a52_restrict_pipes) {
+		pm_runtime_mark_last_busy(bdev->dev);
+		pm_runtime_put_autosuspend(bdev->dev);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -1173,8 +1188,10 @@ static void bam_start_dma(struct bam_chan *bchan)
 	writel_relaxed(bchan->tail * sizeof(struct bam_desc_hw),
 			bam_addr(bdev, bchan->id, BAM_P_EVNT_REG));
 
-	pm_runtime_mark_last_busy(bdev->dev);
-	pm_runtime_put_autosuspend(bdev->dev);
+	if (!bdev->a52_restrict_pipes) {
+		pm_runtime_mark_last_busy(bdev->dev);
+		pm_runtime_put_autosuspend(bdev->dev);
+	}
 }
 
 /**
@@ -1308,16 +1325,27 @@ static const struct of_device_id bam_of_match[] = {
 
 MODULE_DEVICE_TABLE(of, bam_of_match);
 
-static int bam_dma_probe(struct platform_device *pdev)
+static bool bam_a52_filter(struct dma_chan *chan, void *param)
+{
+	struct bam_chan *bchan = to_bam_chan(chan);
+	struct bam_device *bdev = bchan->bdev;
+	u32 pipe = *(u32 *)param;
+
+	return bdev->a52_restrict_pipes && !bam_a52_blocked(bdev) &&
+	       pipe < 31 && (bdev->a52_allowed_pipes & BIT(pipe)) &&
+	       bchan->id == pipe;
+}
+
+static int bam_dma_probe_common(struct platform_device *pdev,
+				const struct qcom_bam_a52_pdata *pd)
 {
 	struct bam_device *bdev;
 	const struct of_device_id *match;
 	struct resource *iores;
 	int ret, i;
 
-	/* The diagnostic provider is scoped to the dynamically created BAM. */
-	if (IS_ENABLED(CONFIG_A52_NGD_LEGACY) &&
-	    !of_property_read_bool(pdev->dev.of_node, "a52,legacy-slim-bam"))
+	/* A52 never binds another BAM node; only the wrapper invokes this. */
+	if (IS_ENABLED(CONFIG_A52_NGD_LEGACY) && !pd)
 		return -ENODEV;
 	bdev = devm_kzalloc(&pdev->dev, sizeof(*bdev), GFP_KERNEL);
 	if (!bdev)
@@ -1325,6 +1353,27 @@ static int bam_dma_probe(struct platform_device *pdev)
 
 	bdev->dev = &pdev->dev;
 
+	if (pd) {
+		bdev->layout = &bam_v1_7_reg_info;
+		bdev->regs = devm_ioremap_resource(bdev->dev, pd->mem);
+		if (IS_ERR(bdev->regs))
+			return PTR_ERR(bdev->regs);
+		bdev->irq = pd->irq;
+		bdev->ee = 1;
+		bdev->num_channels = pd->pipes;
+		bdev->num_ees = pd->ees;
+		bdev->powered_remotely = true;
+		bdev->controlled_remotely = true;
+		bdev->a52_restrict_pipes = true;
+		bdev->a52_allowed_pipes = pd->mask;
+		bdev->a52_pipe[0] = pd->rx;
+		bdev->a52_pipe[1] = pd->tx;
+		bdev->a52_map[0] = (struct dma_slave_map) {
+			dev_name(pd->client), "rx", &bdev->a52_pipe[0] };
+		bdev->a52_map[1] = (struct dma_slave_map) {
+			dev_name(pd->client), "tx", &bdev->a52_pipe[1] };
+		goto configured;
+	}
 	match = of_match_node(bam_of_match, pdev->dev.of_node);
 	if (!match) {
 		dev_err(&pdev->dev, "Unsupported BAM module\n");
@@ -1370,7 +1419,8 @@ static int bam_dma_probe(struct platform_device *pdev)
 		}
 	}
 
-	bdev->bamclk = devm_clk_get(bdev->dev, "bam_clk");
+	configured:
+	bdev->bamclk = pd ? NULL : devm_clk_get(bdev->dev, "bam_clk");
 	if (IS_ERR(bdev->bamclk)) {
 		if (!bdev->controlled_remotely && !bdev->powered_remotely)
 			return PTR_ERR(bdev->bamclk);
@@ -1385,8 +1435,7 @@ static int bam_dma_probe(struct platform_device *pdev)
 	}
 
 	/* The adapter must prove ownership while the QMI vote is held. */
-	bdev->a52_restrict_pipes = of_property_read_bool(pdev->dev.of_node,
-						"a52,legacy-slim-bam");
+	bdev->a52_restrict_pipes = !!pd;
 	if (bdev->a52_restrict_pipes) {
 		if (bam_a52_blocked(bdev)) {
 			ret = -EHOSTDOWN;
@@ -1396,9 +1445,7 @@ static int bam_dma_probe(struct platform_device *pdev)
 		ret = dma_set_mask_and_coherent(bdev->dev, DMA_BIT_MASK(32));
 		if (ret)
 			goto err_disable_clk;
-		ret = of_property_read_u32(pdev->dev.of_node, "a52,allowed-pipes",
-					   &bdev->a52_allowed_pipes);
-		if (ret || !bdev->powered_remotely || !bdev->controlled_remotely ||
+		if (!bdev->powered_remotely || !bdev->controlled_remotely ||
 		    bdev->ee != 1 || !bdev->num_channels || bdev->num_channels > 31 ||
 		    hweight32(bdev->a52_allowed_pipes) != 2 ||
 		    (bdev->a52_allowed_pipes >> bdev->num_channels)) {
@@ -1452,6 +1499,13 @@ static int bam_dma_probe(struct platform_device *pdev)
 	/* set capabilities */
 	dma_cap_zero(bdev->common.cap_mask);
 	dma_cap_set(DMA_SLAVE, bdev->common.cap_mask);
+	if (pd) {
+		/* No generic channel allocation; only the exact consumer map. */
+		dma_cap_set(DMA_PRIVATE, bdev->common.cap_mask);
+		bdev->common.filter.fn = bam_a52_filter;
+		bdev->common.filter.map = bdev->a52_map;
+		bdev->common.filter.mapcnt = ARRAY_SIZE(bdev->a52_map);
+	}
 
 	/* initialize dmaengine apis */
 	bdev->common.directions = BIT(DMA_DEV_TO_MEM) | BIT(DMA_MEM_TO_DEV);
@@ -1476,6 +1530,11 @@ static int bam_dma_probe(struct platform_device *pdev)
 		goto err_bam_channel_exit;
 	}
 
+	if (pd) {
+		dev_info(bdev->dev, "P490 BAM_FILTER client=%s rx=%u tx=%u\n",
+			 dev_name(pd->client), pd->rx, pd->tx);
+		return 0;
+	}
 	ret = of_dma_controller_register(pdev->dev.of_node, bam_dma_xlate,
 					&bdev->common);
 	if (ret)
@@ -1506,6 +1565,11 @@ err_disable_clk:
 	clk_disable_unprepare(bdev->bamclk);
 
 	return ret;
+}
+
+static int bam_dma_probe(struct platform_device *pdev)
+{
+	return bam_dma_probe_common(pdev, NULL);
 }
 
 /*
@@ -1636,9 +1700,30 @@ static struct platform_driver bam_dma_driver = {
 };
 
 #ifdef CONFIG_A52_NGD_LEGACY
-int qcom_bam_a52_register(void)
+int qcom_bam_a52_register(struct platform_device *owner,
+			  const struct qcom_bam_a52_pdata *pd)
 {
-	return platform_driver_register(&bam_dma_driver);
+	void *group;
+	int ret;
+
+	if (!pd || !pd->client || pd->client->parent != &owner->dev ||
+	    pd->client->of_node || !pd->mem || pd->irq <= 0 ||
+	    pd->pipes > 31 || pd->tx >= pd->pipes || pd->rx >= pd->tx ||
+	    pd->tx != pd->rx + 1 || pd->mask != (BIT(pd->rx) | BIT(pd->tx)) ||
+	    dev_get_drvdata(&owner->dev) || pm_runtime_enabled(&owner->dev) ||
+	    qcom_bam_a52_mmio_blocked())
+		return -EINVAL;
+	group = devres_open_group(&owner->dev, NULL, GFP_KERNEL);
+	if (!group)
+		return -ENOMEM;
+	ret = bam_dma_probe_common(owner, pd);
+	if (ret) {
+		dev_set_drvdata(&owner->dev, NULL);
+		devres_release_group(&owner->dev, group);
+	} else {
+		devres_remove_group(&owner->dev, group);
+	}
+	return ret;
 }
 #else
 module_platform_driver(bam_dma_driver);

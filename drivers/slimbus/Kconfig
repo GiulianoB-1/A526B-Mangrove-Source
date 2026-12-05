@@ -33,13 +33,12 @@ config SLIM_QCOM_NGD_CTRL
 	  interface, and communicating with master component residing on ADSP
 	  for bandwidth and data-channel management.
 config A52_NGD_LEGACY
-	bool "A52 Lagoon runtime SLIMbus OF adapter"
+	bool "A52 Lagoon legacy SLIMbus platform wrapper"
 	depends on SLIM_QCOM_NGD_CTRL=y && QCOM_BAM_DMA=y && OF
 	depends on QCOM_RPROC_COMMON=y
-	select OF_DYNAMIC
 	default n
 	help
-	  Build the A52-only legacy resource translation and powered BAM
+	  Build the A52-only read-only platform wrapper and powered BAM
 	  discovery helper. Keep disabled until the NGD and BTFM lifecycle
 	  integration is complete and reviewed.
 

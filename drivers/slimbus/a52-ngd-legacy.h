@@ -4,7 +4,15 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 struct device;
+struct resource;
 struct a52_ngd_bam;
+struct a52_ngd_platform_data {
+	struct device *owner;
+	struct resource *mem;
+	int irq;
+	u32 instance;
+	bool a52_legacy;
+};
 #ifdef CONFIG_A52_NGD_LEGACY
 int a52_ngd_register_driver(void);
 int a52_ngd_bam_prepare(struct device *dev, u32 status,

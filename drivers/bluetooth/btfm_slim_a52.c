@@ -115,7 +115,7 @@ static int a52_btfm_match_pgd(struct device *dev, const void *data)
 {
 	struct slim_device *s = to_slim_device(dev);
 
-	return dev->of_node && of_property_read_bool(dev->of_node, "a52,btfm-pgd") &&
+	return !dev->of_node && s->ctrl == a52_ngd_get_controller() &&
 		s->e_addr.manf_id == 0x217 && s->e_addr.prod_code == 0x220 &&
 		s->e_addr.dev_index == 1 && s->e_addr.instance == 0;
 }
@@ -184,7 +184,7 @@ static void a52_btfm_put_ifd(void *data)
 
 static int a52_btfm_probe(struct slim_device *pgd)
 {
-	struct device_node *parent, *np;
+	struct slim_eaddr pgd_ea, ifd_ea;
 	struct device *dev = &pgd->dev;
 	struct a52_btfm *bt;
 	int ret;
@@ -194,23 +194,16 @@ static int a52_btfm_probe(struct slim_device *pgd)
 		return -ENODEV;
 	if (!a52_btfm_match_pgd(dev, NULL))
 		return -ENODEV;
-	parent = of_get_parent(dev->of_node);
-	if (!parent)
-		return -ENODEV;
-	np = of_get_child_by_name(parent, "ifd");
-	of_node_put(parent);
-	if (!np)
-		return -ENODEV;
+	ret = a52_bt_get_eaddrs(&pgd_ea, &ifd_ea);
+	if (ret)
+		return ret;
 	bt = devm_kzalloc(dev, sizeof(*bt), GFP_KERNEL);
-	if (!bt) {
-		of_node_put(np);
+	if (!bt)
 		return -ENOMEM;
-	}
 	bt->pgd = pgd;
-	bt->ifd = of_slim_get_device(pgd->ctrl, np);
-	of_node_put(np);
-	if (!bt->ifd)
-		return -ENODEV;
+	bt->ifd = slim_get_device(pgd->ctrl, &ifd_ea);
+	if (IS_ERR(bt->ifd))
+		return PTR_ERR(bt->ifd);
 	ret = devm_add_action_or_reset(dev, a52_btfm_put_ifd, bt->ifd);
 	if (ret)
 		return ret;
@@ -250,17 +243,34 @@ static struct slim_driver a52_btfm_driver = {
 int a52_btfm_slim_test(void)
 {
 	struct device *dev;
+	struct slim_controller *ctrl;
+	struct slim_device *pgd, *ifd;
+	struct slim_eaddr pgd_ea, ifd_ea;
 	struct a52_btfm *bt;
 	int ret;
 
 	if (!a52_bt_t1_enabled() || !a52_bt_power_is_on())
 		return -EHOSTDOWN;
 	mutex_lock(&a52_btfm_test_lock);
-	dev = bus_find_device(&slimbus_bus, NULL, NULL, a52_btfm_match_pgd);
-	if (!dev) {
+	ctrl = a52_ngd_get_controller();
+	ret = a52_bt_get_eaddrs(&pgd_ea, &ifd_ea);
+	if (!ctrl || ret) {
 		ret = -ENODEV;
 		goto out_unlock;
 	}
+	/* IFD is created first; only PGD matches the codec driver. */
+	ifd = slim_get_device(ctrl, &ifd_ea);
+	if (IS_ERR(ifd)) {
+		ret = PTR_ERR(ifd);
+		goto out_unlock;
+	}
+	put_device(&ifd->dev);
+	pgd = slim_get_device(ctrl, &pgd_ea);
+	if (IS_ERR(pgd)) {
+		ret = PTR_ERR(pgd);
+		goto out_unlock;
+	}
+	dev = &pgd->dev;
 	WRITE_ONCE(a52_btfm_test_probe, true);
 	ret = device_attach(dev);
 	WRITE_ONCE(a52_btfm_test_probe, false);

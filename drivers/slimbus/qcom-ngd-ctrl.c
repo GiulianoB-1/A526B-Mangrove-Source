@@ -1568,6 +1568,18 @@ static int qcom_slim_ngd_a52_ssr(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+#ifdef CONFIG_A52_NGD_LEGACY
+static struct qcom_slim_ngd_ctrl *a52_ready_ctrl;
+struct slim_controller *a52_ngd_get_controller(void)
+{
+	struct qcom_slim_ngd_ctrl *ctrl = smp_load_acquire(&a52_ready_ctrl);
+
+	if (!ctrl || READ_ONCE(ctrl->a52_lost))
+		return NULL;
+	return &ctrl->ctrl;
+}
+#endif
+
 static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 {
 	if (enable) {
@@ -1613,6 +1625,9 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 
 		if (ctrl->a52_legacy) {
 			ctrl->a52_registered = true;
+#ifdef CONFIG_A52_NGD_LEGACY
+			smp_store_release(&a52_ready_ctrl, ctrl);
+#endif
 			dev_info(ctrl->dev, "P490 NGD_TRANSPORT_REGISTER rc=0\n");
 			pm_runtime_mark_last_busy(ctrl->ctrl.dev);
 			pm_runtime_put_autosuspend(ctrl->ctrl.dev);
@@ -1759,6 +1774,45 @@ static int of_qcom_slim_ngd_register(struct device *parent,
 	return -ENODEV;
 }
 
+/* Non-OF child uses the same reviewed instance offset and QMI owner. */
+static int a52_qcom_slim_ngd_register(struct device *parent,
+				    struct qcom_slim_ngd_ctrl *ctrl, u32 id)
+{
+	struct qcom_slim_ngd *ngd;
+	int ret;
+
+	if (id != 1)
+		return -EINVAL;
+	ngd = kzalloc(sizeof(*ngd), GFP_KERNEL);
+	if (!ngd)
+		return -ENOMEM;
+	ngd->pdev = platform_device_alloc(QCOM_SLIM_NGD_DRV_NAME, id);
+	if (!ngd->pdev) {
+		kfree(ngd);
+		return -ENOMEM;
+	}
+	ngd->id = id;
+	ngd->pdev->dev.parent = parent;
+	ngd->base = ctrl->base + id * ngd_v1_5_offset_info.offset +
+		    (id - 1) * ngd_v1_5_offset_info.size;
+	ctrl->ngd = ngd;
+	ret = platform_device_add(ngd->pdev);
+	if (ret) {
+		platform_device_put(ngd->pdev);
+		goto fail;
+	}
+	if (!ngd->pdev->dev.driver) {
+		platform_device_unregister(ngd->pdev);
+		ret = -ENODEV;
+		goto fail;
+	}
+	return 0;
+fail:
+	ctrl->ngd = NULL;
+	kfree(ngd);
+	return ret;
+}
+
 static int qcom_slim_ngd_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1814,37 +1868,44 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct qcom_slim_ngd_ctrl *ctrl;
 	struct resource *res;
-	int ret;
+	struct a52_ngd_platform_data *data = dev_get_platdata(dev);
+	int ret, irq;
 
-	/* In the diagnostic config, never bind unrelated existing NGD nodes. */
+	/* Only the one-shot wrapper may create the A52 non-OF controller. */
 	if (IS_ENABLED(CONFIG_A52_NGD_LEGACY) &&
-	    !of_property_read_bool(dev->of_node, "a52,legacy-ngd"))
+	    (!data || !data->a52_legacy || dev->of_node ||
+	     data->owner != dev->parent || data->instance != 1))
 		return -ENODEV;
 	ctrl = devm_kzalloc(dev, sizeof(*ctrl), GFP_KERNEL);
 	if (!ctrl)
 		return -ENOMEM;
 
 	dev_set_drvdata(dev, ctrl);
-	ctrl->a52_legacy = of_property_read_bool(dev->of_node, "a52,legacy-ngd");
+	ctrl->a52_legacy = IS_ENABLED(CONFIG_A52_NGD_LEGACY) && data && data->a52_legacy;
 	if (ctrl->a52_legacy && !IS_ENABLED(CONFIG_A52_NGD_LEGACY))
 		return -ENODEV;
 
-	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	res = ctrl->a52_legacy ? data->mem :
+		platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	ctrl->base = devm_ioremap_resource(dev, res);
 	if (IS_ERR(ctrl->base))
 		return PTR_ERR(ctrl->base);
 
-	res = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
-	if (!res) {
-		dev_err(&pdev->dev, "no slimbus IRQ resource\n");
-		return -ENODEV;
+	if (ctrl->a52_legacy)
+		irq = data->irq;
+	else {
+		res = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
+		if (!res)
+			return -ENODEV;
+		irq = res->start;
 	}
-
+	if (irq <= 0)
+		return -EINVAL;
 	if (ctrl->a52_legacy) {
-		ctrl->a52_irq = res->start;
+		ctrl->a52_irq = irq;
 		irq_set_status_flags(ctrl->a52_irq, IRQ_NOAUTOEN);
 	}
-	ret = devm_request_irq(dev, res->start, qcom_slim_ngd_interrupt,
+	ret = devm_request_irq(dev, irq, qcom_slim_ngd_interrupt,
 			       IRQF_TRIGGER_HIGH, "slim-ngd", ctrl);
 	if (ret) {
 		if (ctrl->a52_legacy)
@@ -1876,9 +1937,15 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	ret = platform_driver_register(&qcom_slim_ngd_driver);
 	if (ret)
 		return ret;
-	ret = of_qcom_slim_ngd_register(dev, ctrl);
-	if (ret)
+	ret = ctrl->a52_legacy ? a52_qcom_slim_ngd_register(dev, ctrl, data->instance) :
+		of_qcom_slim_ngd_register(dev, ctrl);
+	if (ret) {
 		platform_driver_unregister(&qcom_slim_ngd_driver);
+		if (ctrl->a52_legacy) {
+			devm_free_irq(dev, irq, ctrl);
+			irq_clear_status_flags(irq, IRQ_NOAUTOEN);
+		}
+	}
 	return ret;
 }
 

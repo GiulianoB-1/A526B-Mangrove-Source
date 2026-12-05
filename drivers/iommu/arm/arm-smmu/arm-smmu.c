@@ -3009,8 +3009,9 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 	}
 
 	/* P490: report the assigned bank, never guess or change it. */
-	if (!ret && dev->of_node &&
-	    of_property_read_bool(dev->of_node, "a52,legacy-slim-bam") &&
+	if (!ret && IS_ENABLED(CONFIG_A52_NGD_LEGACY) && dev->of_node &&
+	    of_device_is_compatible(dev->of_node, "qcom,slim-ngd") &&
+	    !strcmp(dev_name(dev), "3ac0000.slim") &&
 	    fwspec->num_ids == 1 &&
 	    FIELD_GET(ARM_SMMU_SMR_ID, fwspec->ids[0]) == 0x1026 &&
 	    FIELD_GET(ARM_SMMU_SMR_MASK, fwspec->ids[0]) == 0 &&
