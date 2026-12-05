@@ -1,0 +1,86 @@
+name: P490 OFDYN1 A7 silent OF put diagnostic (NO FLASH)
+on:
+  push:
+    branches: ['review/p490-a7-package']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  a7:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 210
+    env:
+      LOCALVERSION: ''
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: ad8f45ca1fc137ae3e7415891152cbe24d610f52
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Preflight parser and prove single source guard
+        run: |
+          set -Eeuo pipefail
+          python3 -m py_compile ci/p490_hang_bisect.py
+          python3 ci/test_p490_hang_bisect.py
+          test "$(git rev-parse verified/perf1-zram^{commit})" = 5d71e196afcb9b22491114c9520528a9daa99609
+          git worktree add --detach "$RUNNER_TEMP/source" "$SOURCE"
+          test "$(git rev-parse "$SOURCE^")" = 1f9bfce57b1d99af30372265ef95d2ff92b126dd
+          test "$(git diff --name-only 1f9bfce57b1d99af30372265ef95d2ff92b126dd "$SOURCE")" = drivers/of/dynamic.c
+          git diff --exit-code 1f9bfce57b1d99af30372265ef95d2ff92b126dd "$SOURCE" -- ci/build.config ci/build-manifest.json drivers/ufs drivers/scsi/ufs drivers/firmware drivers/soc/qcom/p472_tg_audio fs/fuse arch/arm64/boot/dts
+          git diff 1f9bfce57b1d99af30372265ef95d2ff92b126dd "$SOURCE" -- drivers/of/dynamic.c
+          git diff 1f9bfce57b1d99af30372265ef95d2ff92b126dd "$SOURCE" -- drivers/of/dynamic.c >> "$GITHUB_STEP_SUMMARY"
+      - name: Authenticate PERF1 and exact bisect A and A2 configurations
+        run: |
+          set -Eeuo pipefail
+          mkdir inputs
+          for pair in 'perf 15328143547' 'a 15875690007' 'a2 15878034038'; do
+            read -r name id <<< "$pair"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > "inputs/$name.json"
+            curl --fail --silent --show-error --location --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" -o "inputs/$name.zip"
+          done
+          printf '%s  %s\n' 723b5dc8f7f8baa95c657bd7213ea5072f824b8ef018089ed27efa21e4911a8a inputs/perf.zip | sha256sum -c -
+          printf '%s  %s\n' 31aa70c41585ce5899c86ad01999565e7c47aa089f732a3850cfacdadab87862 inputs/a.zip | sha256sum -c -
+          printf '%s  %s\n' e7c66a482499f87d54680fde26f0a69fb74b179e17737630a07d6bba0a038a36 inputs/a2.zip | sha256sum -c -
+      - name: Reproduce exact A and A2 config
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y clang lld llvm binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+          src="$RUNNER_TEMP/source"
+          out="$RUNNER_TEMP/build"
+          mkdir "$out"
+          cp "$src/ci/build.config" "$out/.config"
+          make -C "$src" O="$out" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 olddefconfig
+          sed '/^# CONFIG_OF_DYNAMIC is not set$/d' "$out/.config" | cmp "$src/ci/build.config" -
+          "$src/scripts/config" --file "$out/.config" --enable OF_DYNAMIC
+          make -C "$src" O="$out" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 olddefconfig
+          unzip -p inputs/a.zip .config | cmp - "$out/.config"
+          unzip -p inputs/a2.zip .config | cmp - "$out/.config"
+          "$src/scripts/diffconfig" "$src/ci/build.config" "$out/.config" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -Fx CONFIG_OF_DYNAMIC=y "$out/.config"
+          grep -Fx CONFIG_SPI_DYNAMIC=y "$out/.config"
+          grep -Fx '# CONFIG_SLIMBUS is not set' "$out/.config"
+      - name: Compile changed OF object first
+        run: |
+          set -Eeuo pipefail
+          make -C "$RUNNER_TEMP/source" O="$RUNNER_TEMP/build" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 -j2 drivers/of/dynamic.o
+      - name: Native full kernel build
+        run: |
+          set -Eeuo pipefail
+          make -C "$RUNNER_TEMP/source" O="$RUNNER_TEMP/build" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image vmlinux
+      - name: Authenticated review-only A7 package
+        run: |
+          set -Eeuo pipefail
+          python3 ci/p490_hang_bisect.py A7 "$RUNNER_TEMP/source" "$RUNNER_TEMP/build"
+          (cd package && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done > SHA256SUMS && sha256sum -c SHA256SUMS)
+          cat package/provenance.json package/config.diff >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: P490-BISECT-A7-REVIEW-NO-FLASH-${{ github.sha }}
+          path: package/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 90
