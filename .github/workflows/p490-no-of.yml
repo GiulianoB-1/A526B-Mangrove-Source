@@ -1,7 +1,7 @@
 name: P490 Review21 T1 without dynamic OF (NO FLASH)
 on:
   push:
-    branches: ['review/p490-bta1-no-of-dynamic']
+    branches: ['review/p490-no-of-package']
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,6 +11,9 @@ concurrency:
   cancel-in-progress: true
 jobs:
   t1:
+    defaults:
+      run:
+        working-directory: approved-source
     runs-on: ubuntu-22.04
     timeout-minutes: 210
     env:
@@ -22,6 +25,13 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Pin exact Review22 approved kernel source
+        working-directory: .
+        run: |
+          set -Eeuo pipefail
+          git worktree add --detach approved-source b3fa8bcc802777a2de49e64664b59b745d3aba01
+          test "$(git -C approved-source rev-parse HEAD)" = b3fa8bcc802777a2de49e64664b59b745d3aba01
+          git diff --exit-code b3fa8bcc802777a2de49e64664b59b745d3aba01 HEAD -- drivers include arch fs kernel sound ci/build.config ci/build-manifest.json
       - name: Prove protected source and remove all OF mutations from adapter
         run: |
           set -Eeuo pipefail
@@ -72,6 +82,20 @@ jobs:
           expected=old.replace(b'# CONFIG_A52_NGD_LEGACY is not set\n',b'CONFIG_A52_NGD_LEGACY=y\nCONFIG_A52_BTFM_T1=y\n')
           assert expected!=old and Path('out_probe/.config').read_bytes()==expected
           PY
+          # Execute the actual packaging script's byte-replacement expression
+          # against the authenticated config before investing in full compilation.
+          python3 - <<'PY'
+          import ast, zipfile, re, os
+          from pathlib import Path
+          p=Path(os.environ['GITHUB_WORKSPACE'])/'ci/p490_t1_package.py'
+          tree=ast.parse(p.read_text())
+          matches=[n for n in ast.walk(tree) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='expected' for t in n.targets)]
+          assert len(matches)==1
+          with zipfile.ZipFile('inputs/b.zip') as z:
+              bcfg=z.read('.config')
+          actual=eval(compile(ast.Expression(matches[0].value),str(p),'eval'),{'bcfg':bcfg})
+          assert actual!=bcfg and actual==Path('out_probe/.config').read_bytes(), 'packaging exact config preflight'
+          PY
           scripts/diffconfig ci/build.config out_probe/.config | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Compile changed transport objects
         run: |
@@ -84,8 +108,8 @@ jobs:
       - name: Authenticate boot template and package review candidate
         run: |
           set -Eeuo pipefail
-          python3 -m py_compile ci/p490_t1_package.py
-          python3 ci/p490_t1_package.py
+          python3 -m py_compile "$GITHUB_WORKSPACE/ci/p490_t1_package.py"
+          python3 "$GITHUB_WORKSPACE/ci/p490_t1_package.py"
           cmp ci/build.config out/.config
           git diff --exit-code HEAD -- ci/build.config ci/build-manifest.json
           git diff f43cd02e5ac530e066c2bb130eb22d1de7734197 HEAD -- drivers include > package/review21-source.diff
@@ -94,7 +118,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: P490-T1-NO-OF-REVIEW-NO-FLASH-${{ github.sha }}
-          path: package/
+          path: approved-source/package/
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 90

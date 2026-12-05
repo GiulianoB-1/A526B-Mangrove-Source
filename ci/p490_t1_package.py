@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Review17 diagnostic boot package. Authenticate exact verified PERF1 template."""
-import difflib, gzip, hashlib, json, re, struct, subprocess, zipfile
+import difflib, gzip, hashlib, json, os, re, struct, subprocess, zipfile
 from pathlib import Path
 from p480_boot_repack import align, calculate_boot_id, parse_boot
 
@@ -53,7 +53,7 @@ with auth("b",15872594199,47393750268,B_CI,B_ZIP) as z:
     bproof=json.loads(z.read("provenance.json"))
     req(bproof["source_commit"]==B_SOURCE and bproof["config_sha256"]==sha(bcfg),"B config provenance")
     req(bproof["variant"]=="B" and not bproof["flash_authorized"],"B variant")
-    expected=bcfg.replace(b"# CONFIG_A52_NGD_LEGACY is not set\\n",b"CONFIG_A52_NGD_LEGACY=y\\nCONFIG_A52_BTFM_T1=y\\n")
+    expected=bcfg.replace(b"# CONFIG_A52_NGD_LEGACY is not set\n",b"CONFIG_A52_NGD_LEGACY=y\nCONFIG_A52_BTFM_T1=y\n")
     req(expected!=bcfg and new==expected,"config differs from B beyond exact two adapter symbols")
 a,b = config(old),config(new)
 delta = {k:(a.get(k),b.get(k)) for k in a.keys() | b.keys() if a.get(k)!=b.get(k)}
@@ -137,6 +137,8 @@ pkg=Path("package");pkg.mkdir(exist_ok=True)
 (pkg/"linked-symbols.txt").write_text("\n".join(l.decode() for l in smap.splitlines() if any(re.search(rb"\s"+s.encode()+rb"(?:\.[^\s]+)?$",l) for s in symbols))+"\n")
 (pkg/"kernel-build.txt").write_text(banner+"\n")
 commit=git("rev-parse","HEAD").decode().strip()
+req(commit=="b3fa8bcc802777a2de49e64664b59b745d3aba01","Review22 approved source pin")
+req(not git("status","--porcelain","--untracked-files=no").strip(),"approved tracked source clean")
 manifest=json.loads(Path("ci/build-manifest.json").read_text())
 req(manifest["kernel_config_sha256"]==PERF_CONFIG and manifest["strict"] and not manifest["missing_required"] and not manifest["flash_authorized"],"baseline manifest")
 manifest.update(kernel_config_sha256=sha(new),diagnostic_only=True,diagnostic_source_commit=commit,flash_authorized=False)
@@ -144,6 +146,6 @@ manifest.update(kernel_config_sha256=sha(new),diagnostic_only=True,diagnostic_so
 for name in ("P490-T1-REVIEW21.md",):
     (pkg/name).write_bytes((Path("ci")/name).read_bytes())
 (pkg/"README-DO-NOT-FLASH.txt").write_text("P490 BTA1-T1 diagnostic only. NO FLASH until Claude approves. No hardware test claimed. Reboot clears one-shot activation; no SSR/removal test.\n")
-report=dict(source_commit=commit,template_commit=PERF,template_artifact_id=15328143547,template_archive_sha256=PERF_ZIP,template_boot_sha256=PERF_BOOT,boot_sha256=sha(out),image_sha256=sha(native),config_sha256=sha(new),system_map_sha256=sha(smap),kernel_banner=banner,kernel_build_time=timestamp.group(),flash_authorized=False,hardware_validated=False,invariants=invariants,production_config_unchanged=True,config_b_reference=B_SOURCE,config_b_archive_sha256=B_ZIP,config_b_sha256=sha(bcfg),dynamic_of_disabled=True)
+report=dict(source_commit=commit,ci_commit=os.environ["GITHUB_SHA"],template_commit=PERF,template_artifact_id=15328143547,template_archive_sha256=PERF_ZIP,template_boot_sha256=PERF_BOOT,boot_sha256=sha(out),image_sha256=sha(native),config_sha256=sha(new),system_map_sha256=sha(smap),kernel_banner=banner,kernel_build_time=timestamp.group(),flash_authorized=False,hardware_validated=False,invariants=invariants,production_config_unchanged=True,config_b_reference=B_SOURCE,config_b_archive_sha256=B_ZIP,config_b_sha256=sha(bcfg),dynamic_of_disabled=True)
 (pkg/"P490-T1-provenance.json").write_text(json.dumps(report,indent=2,sort_keys=True)+"\n")
 print(json.dumps(report,indent=2,sort_keys=True))
