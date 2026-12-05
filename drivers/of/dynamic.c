@@ -15,6 +15,9 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/init.h>
+#include <linux/atomic.h>
 
 #include "of_private.h"
 
@@ -38,6 +41,63 @@ struct device_node *of_node_get(struct device_node *node)
 }
 EXPORT_SYMBOL(of_node_get);
 
+/*
+ * A7 diagnostic: no formatting, printk, allocation or OF traversal on
+ * the blocked put path. Slots are never reused, even after saturation.
+ */
+#define A52_OF_RECORD_MAX 64
+struct a52_of_record {
+	struct device_node *node;
+	void *caller;
+	unsigned int refs;
+	bool ready;
+};
+static struct a52_of_record a52_of_records[A52_OF_RECORD_MAX];
+static atomic_t a52_of_next = ATOMIC_INIT(0);
+
+static void a52_of_record_put(struct device_node *node, void *caller)
+{
+	int slot = atomic_read(&a52_of_next);
+	struct a52_of_record *rec;
+
+	do {
+		if (slot >= A52_OF_RECORD_MAX)
+			return;
+	} while (!atomic_try_cmpxchg(&a52_of_next, &slot, slot + 1));
+
+	rec = &a52_of_records[slot];
+	rec->node = node;
+	rec->caller = caller;
+	rec->refs = kref_read(&node->kobj.kref);
+	/* Publish only fully initialized records to concurrent readers. */
+	smp_store_release(&rec->ready, true);
+}
+
+/* Process context only; no OF lock held when formatting starts. */
+static int a52_of_blocked_show(struct seq_file *m, void *unused)
+{
+	int i, count = atomic_read(&a52_of_next);
+
+	seq_printf(m, "A7 slots=%d capacity=%d full=%d\n", count,
+		   A52_OF_RECORD_MAX, count == A52_OF_RECORD_MAX);
+	for (i = 0; i < count; i++) {
+		struct a52_of_record *rec = &a52_of_records[i];
+
+		if (!smp_load_acquire(&rec->ready))
+			continue;
+		seq_printf(m, "A52 OF_STATIC_PUT_BLOCKED slot=%d node=%pOF caller=%pS refs=%u\n",
+			   i, rec->node, rec->caller, rec->refs);
+	}
+	return 0;
+}
+
+static int __init a52_of_blocked_init(void)
+{
+	return proc_create_single("a52_of_blocked", 0400, NULL,
+				  a52_of_blocked_show) ? 0 : -ENOMEM;
+}
+late_initcall(a52_of_blocked_init);
+
 /**
  * of_node_put() - Decrement refcount of a node
  * @node:	Node to dec refcount, NULL is supported to simplify writing of
@@ -58,8 +118,7 @@ void of_node_put(struct device_node *node)
 		    refcount_dec_not_one(&node->kobj.kref.refcount))
 			return;
 
-		pr_err_ratelimited("A52 OF_STATIC_PUT_BLOCKED %pOF caller=%pS\n",
-				   node, __builtin_return_address(0));
+		a52_of_record_put(node, __builtin_return_address(0));
 		return;
 	}
 
